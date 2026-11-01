@@ -1,0 +1,8 @@
+{
+  "submit_url": "https://provider.example.invalid/REPLACE_FROM_OFFICIAL_DOCS",
+  "poll_url": "https://provider.example.invalid/REPLACE_FROM_OFFICIAL_DOCS/{task_id}",
+  "api_key_env": "VIDEO_API_KEY",
+  "body": {"model": "REPLACE_FROM_OFFICIAL_DOCS", "prompt": "$prompt", "duration": "$seconds", "aspect_ratio": "$ratio"},
+  "task_id_path": "id", "status_path": "status", "video_url_path": "output.video_url",
+  "success_values": ["succeeded"], "failure_values": ["failed", "cancelled"]
+}
