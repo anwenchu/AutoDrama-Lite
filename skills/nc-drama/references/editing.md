@@ -13,3 +13,5 @@
 输出版本化 final/preview MP4、ASS、SRT、JSON manifest。manifest 标 qc=pending；实际全片检查后另写 qc.md。不生成 BGM/SFX 素材、不自动做节拍检测、不声称修复了角色漂移。人物场景不连续要修图或重拍，淡入淡出不能代替。
 
 旧项目兼容 native（保留原音）和 external（使用 audio/mix.wav），自动旁白字幕仅在 narration 模式启用。
+
+新导出manifest保存输入指纹。完成实际全片检查后通过review.py post记录证据；后续视频选片、入出点、配音、字幕或音乐改变，会使成片状态显示过期。预算备注变化不应要求重渲染。

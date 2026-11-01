@@ -24,6 +24,7 @@ class WorkflowTest(unittest.TestCase):
         (self.root / 'script.md').write_text('# 夜归\nB001 灯亮了。\n', encoding='utf-8')
         self.p = read(self.root / 'project.json')
         self.p['target_seconds'] = 2
+        self.p['budget'] = {'authorized': True, 'limit_usd': '10'}
         save(self.root / 'project.json', self.p)
         self.s = {'id': 'S001', 'beat_refs': ['B001'], 'seconds': 2,
                   'purpose': '揭示回家', 'visual': '夜间走廊', 'action': '灯亮起',
@@ -36,7 +37,7 @@ class WorkflowTest(unittest.TestCase):
         self.config = {'submit_url': 'https://api.test/jobs', 'poll_url': 'https://api.test/jobs/{task_id}',
                        'api_key_env': 'TEST_VIDEO_KEY', 'body': {'prompt': '$prompt'},
                        'task_id_path': 'id', 'status_path': 'status', 'video_url_path': 'video',
-                       'success_values': ['done'], 'failure_values': ['failed']}
+                       'success_values': ['done'], 'failure_values': ['failed'], 'cost_upper_bound_usd': '.10'}
         save(self.root / 'provider.json', self.config)
         self.review()
 
@@ -44,7 +45,9 @@ class WorkflowTest(unittest.TestCase):
         self.temp.cleanup()
 
     def review(self):
-        save(self.root / 'reviews.json', {'fingerprint': fingerprint(self.root, self.p, self.data), 'preflight': 'pass'})
+        from review import record
+        for stage in ('script','art','director','preflight'):
+            record(self.root,self.p,self.data,stage,'pass','离线测试夹具，已核对对应结构与引用',[])
 
     def cli(self, *args):
         with patch.object(sys, 'argv', ['video.py', args[0], str(self.root), *args[1:]]), contextlib.redirect_stdout(io.StringIO()):

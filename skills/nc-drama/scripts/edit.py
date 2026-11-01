@@ -12,6 +12,8 @@ from speech import checked_speech
 
 def render(root, p, data, preview=False, burn=True):
     preflight(root, p, data)
+    from review import post_inputs
+    input_snapshot = post_inputs(root,p,data)
     tasks = read(root / 'tasks.json')['takes']
     manifest = []
     tag = ('preview-' if preview else 'final-') + stamp()
@@ -131,7 +133,8 @@ def render(root, p, data, preview=False, burn=True):
         probe(pending)
         pending.replace(out)
     save(out.with_suffix('.json'), {'preview': preview, 'clips': manifest, 'timeline_duration': total,
-         'duration': probe(out)['duration'], 'qc': 'pending', 'subtitles': subtitle_state})
+         'duration': probe(out)['duration'], 'qc': 'pending', 'subtitles': subtitle_state,
+         'inputs_fingerprint': input_snapshot})
     print(str(out) + '\n导出完成，尚需全片视听检查')
     return out
 

@@ -44,6 +44,7 @@ def image_body(root, p, item, config):
             'prompt': p.get('style', '') + '\n' + item['prompt'],
             'aspect_ratio': item.get('ratio', p['ratio']),
             'response_format': 'b64_json', 'n': 1,
+            'resolution': '1k',
             'quality': config.get('image_quality', 'low')}
     if len(refs) == 1:
         body['image'] = {'url': data_uri(local(root, refs[0]['file']))}
@@ -68,11 +69,13 @@ def store_image(root, raw, candidate):
 
 def main():
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument('command', choices=['generate', 'download', 'import', 'approve', 'bind', 'status'])
+    a.add_argument('command', choices=['generate', 'download', 'import', 'approve', 'bind', 'status', 'recover', 'resolve-rejected'])
     a.add_argument('project')
     a.add_argument('asset_id', nargs='?')
     a.add_argument('value', nargs='?', help='import: 图片路径；bind: 镜号')
     a.add_argument('--note')
+    a.add_argument('--candidate', help='选择或恢复指定历史候选 ID，默认最新候选')
+    a.add_argument('--result-url', help='从供应商核实的已有图片结果地址；不重新生成')
     args = a.parse_args()
     root, p, shots = load(args.project)
     with lock(root):
@@ -82,7 +85,7 @@ def main():
                 print(item['id'], item['kind'], item.get('selected') or '未选定')
             return
         item = next(i for i in library['items'] if i['id'] == args.asset_id)
-        fp = signature(root, p, item)
+        fp = signature(root, p, item) if args.command in ('generate', 'import', 'approve') else None
         if args.command in ('generate', 'import'):
             if args.command == 'generate' and any(c['status'] == 'submission_unknown' for c in item.get('candidates', [])):
                 raise ValueError('上次图片提交结果不明，请先核查，不能自动重试付费请求')
@@ -96,13 +99,18 @@ def main():
                 import os
                 if not os.environ.get(config['api_key_env']):
                     raise ValueError('缺少环境变量 ' + config['api_key_env'])
+                from budget import quote, reserve
+                reserve(root, p, c['id'], 'image', quote(config, 'image', body))
                 item.setdefault('candidates', []).append(c)
                 c['status'] = 'submission_unknown'
                 save(root / 'assets.json', library)
                 try:
                     response = request(url, config, body)
-                except Exception:
-                    raise ValueError('图片提交结果不明；不自动重发，请核查供应商')
+                except Exception as error:
+                    from submission import failure
+                    c.update(failure(error))
+                    save(root/'assets.json', library)
+                    raise ValueError(c['reason'])
                 result = response['data'][0]
                 if result.get('b64_json'):
                     raw = base64.b64decode(result['b64_json'], validate=True)
@@ -123,14 +131,30 @@ def main():
                 c = approved_asset(root, p, item['id'])
                 from common import shot
                 s = shot(shots, args.value)
+                old = s.get('first_frame')
+                if old and old != c['file']:
+                    s.setdefault('frame_history', []).append(old)
                 s['first_frame'] = c['file']
-                s['art_refs'] = list(dict.fromkeys([*s.get('art_refs', []), item['id']]))
+                kinds = {a['id']: a['kind'] for a in library['items']}
+                # Only one current frame; character/location refs can remain.
+                s['art_refs'] = list(dict.fromkeys([aid for aid in s.get('art_refs', [])
+                                                  if kinds.get(aid) != 'frame'] + [item['id']]))
                 s['selected_take'] = None
                 save(root / 'shots.json', shots)
                 print('首帧已绑定 ' + s['id'])
                 return
-            c = item['candidates'][-1]
-            if args.command == 'download':
+            c = (next(c for c in item['candidates'] if c['id'] == args.candidate)
+                 if args.candidate else item['candidates'][-1])
+            if args.command in ('recover','resolve-rejected'):
+                if c['status'] != 'submission_unknown' or not args.note:
+                    raise ValueError('需提交不明记录和核查证据 --note')
+                if args.command == 'recover':
+                    if not args.result_url:
+                        raise ValueError('恢复图片需要已核实 --result-url')
+                    c.update(url=urlcheck(args.result_url),status='remote_succeeded',recovery_note=args.note)
+                else:
+                    c.update(status='submission_rejected',recovery_note=args.note)
+            elif args.command == 'download':
                 if c['status'] != 'remote_succeeded':
                     raise ValueError('没有待下载的已生成图片')
                 if c.get('cached'):

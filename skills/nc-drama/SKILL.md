@@ -1,45 +1,32 @@
 ---
 name: nc-drama
-description: 面向个人创作者制作旁白驱动的 AI 剧情短剧，使用角色定妆与场景美术、导演分镜、EdgeTTS 配音时间戳、Grok 图生视频、pysubs2 字幕及 FFmpeg 合成；支持导入首帧、继续任务和局部重拍。不用于影视解说混剪。
+description: 调度 AutoDrama-Lite 多环节短剧制作，查看项目进度、选择下一步、管理付费预算和任务恢复；单独编剧、美术、导演、审查、配音剪辑使用对应专业技能。
 ---
 
-# nc-drama：旁白驱动的极简短剧
+# 短剧制作总控
 
-Codex 负责编剧、人物塑造、美术与导演提示词及审查；本地脚本负责可靠执行。`BASE` 是本 skill 所在目录，不是当前工作目录。不另搭平台、数据库或多 Agent 系统。
+只负责流程、进度、交接和执行调度。专业工作交给对应skill，不在总入口复制全部创作规范。先读 [共享运行与阶段交接](references/runtime.md)。
 
-## 开始与恢复
-- 先读项目 project.json、script.md、shots.json、assets.json 和 reviews.json，从未完成处继续。
-- 新项目：`python3 BASE/scripts/check.py init PROJECT`。默认 60 秒、9:16、旁白驱动、Grok 视频和图片官方 API；预算备注默认不授权付费，先完成创作。
-- 运行需要 Python 3.12+、edge-tts、pysubs2、FFmpeg（含 libass）及 FFprobe。依赖版本见 BASE/requirements.txt；仓库根也有同内容。优先项目虚拟环境，不擅自改系统软件。FFMPEG_BIN/FFPROBE_BIN 可指定路径。
-- XAI_API_KEY 从环境读取，不写入数据或日志；.env 不自动加载。API 提交前检查用户已有授权范围和预算，获授权后无需每镜重复确认。仅要求制作 skill 不代表授权付费出图/视频。
+## 专业分工
 
-## 1. 剧本和人物
-读 [writing.md](references/writing.md)。保留 source.md，写 script.md，动作/旁白拍用 B001 等稳定 ID。优先一个主要冲突、少人物、少地点；旁白推动剧情，画面展示行动和反应。角色记录目标、关系、性格、外观和说话方式，不把“漂亮人物”当成人物塑造。
+| 需求 | 技能 | 主要产物 |
+|---|---|---|
+| 故事、人物动机、剧本与旁白 | $nc-drama-script | script.md、人物表 |
+| 定妆、场景、道具、首帧 | $nc-drama-art | assets.json、批准图片 |
+| 调度、分镜、运镜、视频提示词 | $nc-drama-director | shots.json |
+| 语义/素材/成片审查 | $nc-drama-review | findings、reviews.json |
+| 配音、时间戳、字幕、声音、剪辑 | $nc-drama-post | 音频与导出 |
 
-## 2. 定妆、美术与导演分镜
-读 [art.md](references/art.md)、[directing.md](references/directing.md)、[data.md](references/data.md)。
-- assets.json 列 character/location/prop/frame；先出主要角色定妆与复用场景，再从已选参考派生每镜首帧，按实际需要补近景、侧面、表情和服装变体。统一 project.style。
-- `art.py generate/import/approve/bind` 管图片；已有首帧直接 `video.py frame PROJECT S001 IMAGE`。未实际看过图片不能批准；文字描述不能冒充参考图。
-- shots.json 一条是可独立生成的短镜段：节拍、画面、起止状态、动作、运镜、narration、图片引用。复杂动作拆镜；少做正面说话，避免增加口型环节。每张首帧都要核对脸、服装、场景、手和道具。
+这些都是同一会话可独立调用的专业skills，不强制多Agent。Grok请求、下载和FFmpeg属于共享执行工具，不为每个API再建一个skill。
 
-## 3. 配音、时长与提示词审查
-读 [narration.md](references/narration.md)、[review.md](references/review.md)。
-- 先运行 `speech.py PROJECT`：EdgeTTS 逐镜配音与词级边界，测量实际音频，再更新镜段整数秒数。未变更的配音直接复用，不固定再跑 Whisper。超过上限先拆旁白，不截断声音。
-- Grok 的 prompt 只描述画面/动作/运镜，不把画外旁白当作人物对白；旁白模式提交 generate_audio=false，最终由本地配音。
-- 检查总时长和剧本覆盖；`check.py source-hash/validate/fingerprint`，按 review.md 写 reviews.json。最多两轮自动修正，仍有问题报告具体阻碍，不无限重写或付费抽卡。
+## 每次执行
 
-## 4. Grok 视频与选片
-读 [generation.md](references/generation.md)。`video.py plan` 可检查不含图片数据的请求摘要；`submit/poll/download` 生成、续查和落盘。默认模型在 provider.json，可按官方价格和样片效果调整，不臆测服务可用性。
+1. 确认 PROJECT，运行共享 scripts/status.py，向用户展示“环节 / 产物 / 审查状态 / 阻塞 / 下一步”。已有有效成果不重做。
+2. 根据请求和实际依赖读取对应专业 SKILL.md。只做用户授权范围：仅编剧不调用付费出图，仅看进度不改变项目。
+3. 阶段产物完成后运行结构检查，由专业审查记录具体证据。上游变更导致审查过期时只回到受影响阶段，不伪造完成度。
+4. 生成前检查结构化预算与有效审查，逐镜调用 video.py plan/submit/poll/download。submit前报价预留；--retake 明确表示新生成。阶段结束重新显示进度。
+5. 提交结果不明先核查供应商；`video.py recover PROJECT SHOT --take ID --remote-id 已核实ID --note 证据`，再poll。401/400/429等明确拒绝修正后可显式重试；超时/5xx不盲目重提。图片结果不明先核查，不能删除记录重试。
+6. 支持任意候选选择：视频 approve/poll/download 可 --take，图片 approve/download 可 --candidate；不默认最新就是最好。
+7. 完成所有镜头后交后期合成和全片审查。预演、导出、正式验收是不同状态；输出文件存在不代表成片质量通过。
 
-提交结果不明不能盲目重发；下载失败只重下载；显式 --retake 才新生成。实际看过角色、动作、连续性后 `approve --note`。旁白声音也须听核，但没有原生对白不必检口型；未检查标记待检，不凭首帧宣称视频合格。
-
-## 5. 字幕、混音与交付
-读 [editing.md](references/editing.md)。`edit.py PROJECT` 自动根据选片裁切、逐镜旁白、真实词级时间戳制作 SRT/ASS、少量关键词高亮、SFX 定位、BGM 压低和字幕烧录。默认硬切，避免转场破坏时长和动作；不做自动卡点或视觉事件识别的虚假承诺。
-
-设置 edit.in/out 前核对旁白完整性。SFX.at 是实际核实的镜内时间，不把剧本预估当成已实现动作时刻。最后全片看听，在 outputs/qc.md 标 pass/fail/未检查；导出成功不等于审美和连续性已验收。--preview 允许缺镜占位，不能当正式成片；--no-burn 仅生成字幕文件。
-
-## 修改
-- 改剧本后重核分镜，再更新 script_sha256，不只改 hash 绕过审查。
-- 改旁白/音色先重配；改首帧/参考图先重审。审查指纹变化后重新预审，生成指纹变化的镜头才重拍。配音文件本身变更会被检查。
-- shots.json 保存创作/选片；tasks.json 保存视频状态；assets.json 保存美术候选。保留旧素材，不手改失败为成功；提交结果不明的核查恢复见 generation.md。
-- 支持仅编剧、美术、分镜、配音、审查、继续任务、局部重拍、重新剪辑；只读对应参考文件。
+未配置 API 时先跑免费编剧、分镜、配音与预演，明确哪些美术/视频仍未完成。XAI_API_KEY 只读环境，.env不自动加载，不在聊天或项目文件写密钥。

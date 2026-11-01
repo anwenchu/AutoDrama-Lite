@@ -53,12 +53,14 @@ def latest(tasks, sid):
 
 def main():
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument('command', choices=['submit', 'poll', 'download', 'import', 'frame', 'approve', 'status', 'plan'])
+    a.add_argument('command', choices=['submit', 'poll', 'download', 'import', 'frame', 'approve', 'status', 'plan', 'recover'])
     a.add_argument('project')
     a.add_argument('shot_id', nargs='?')
     a.add_argument('file', nargs='?')
     a.add_argument('--retake', action='store_true')
     a.add_argument('--note')
+    a.add_argument('--take', help='查询、下载或选择指定历史候选 ID')
+    a.add_argument('--remote-id', help='核实过的远端任务 ID，用于 recover')
     args = a.parse_args()
     root, p, data = load(args.project)
     with lock(root):
@@ -74,12 +76,19 @@ def main():
                 raise ValueError('frame 需要本地图片路径')
             c = {'id': s['id'] + '-' + stamp()}
             store_image(root, Path(args.file).read_bytes(), c)
+            old = s.get('first_frame')
+            if old and old != c['file']:
+                s.setdefault('frame_history', []).append(old)
+            library = read(root / 'assets.json')
+            frame_ids = {a['id'] for a in library['items'] if a['kind'] == 'frame'}
+            s['art_refs'] = [aid for aid in s.get('art_refs', []) if aid not in frame_ids]
             s['first_frame'] = c['file']
             s['selected_take'] = None
             save(root / 'shots.json', data)
             print(local(root, c['file']))
             return
-        current = inputs(root, p, s)
+        # Recovery must depend on the submitted task, not mutable/deleted source assets.
+        current = inputs(root, p, s) if args.command in ('submit', 'import', 'plan', 'approve') else None
         if args.command == 'plan':
             config = read(root / 'provider.json')
             if config.get('kind') != 'grok':
@@ -126,6 +135,8 @@ def main():
                 tasks['takes'].append(t)
                 save(root / 'tasks.json', tasks)
             else:
+                from budget import quote, reserve
+                reserve(root, p, t['id'], 'video', quote(config, 'video', body))
                 tasks['takes'].append(t)
                 save(root / 'tasks.json', tasks)  # Persist intent before network.
                 try:
@@ -137,14 +148,21 @@ def main():
                     if not remote_id:
                         raise ValueError('响应缺少远端任务 ID')
                     t.update(status='submitted', remote_id=str(remote_id))
-                except Exception:
-                    t['status'] = 'submission_unknown'
+                except Exception as error:
+                    from submission import failure
+                    t.update(failure(error))
                     save(root / 'tasks.json', tasks)
-                    raise ValueError('提交结果不明，已保存状态；请核查供应商任务，禁止盲目重提')
+                    raise ValueError(t['reason'])
                 save(root / 'tasks.json', tasks)
         else:
-            t = latest(tasks, s['id'])
-            if args.command == 'poll':
+            t = (next(t for t in tasks['takes'] if t['id'] == args.take and t['shot_id'] == s['id'])
+                 if args.take else latest(tasks, s['id']))
+            if args.command == 'recover':
+                if t['status'] not in ('submitting', 'submission_unknown') or not args.remote_id or not args.note:
+                    raise ValueError('恢复需提交不明记录、已核实 --remote-id 和 --note')
+                t.update(remote_id=args.remote_id, status='submitted', recovery_note=args.note)
+                save(root/'tasks.json', tasks)
+            elif args.command == 'poll':
                 if t['status'] not in ('submitted', 'running', 'remote_succeeded'):
                     raise ValueError('任务不在可查询状态')
                 config = t['provider']

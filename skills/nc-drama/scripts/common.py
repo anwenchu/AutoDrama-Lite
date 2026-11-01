@@ -50,7 +50,8 @@ def shot(data, sid):
 
 
 def inputs(root, project, s):
-    content = {k: v for k, v in s.items() if k not in ('selected_take', 'edit', 'speech', 'sfx', 'highlights')}
+    content = {k: v for k, v in s.items() if k not in ('selected_take', 'edit', 'speech', 'sfx', 'highlights',
+                                                     'frame_history', 'narration', 'voice')}
     refs = {r: file_hash(local(root, r)) for r in s.get('references', [])}
     chars = [c for c in project.get('characters', []) if c['id'] in s.get('characters', [])]
     for c in chars:
@@ -85,6 +86,11 @@ def preflight(root, project, data):
     review = read(root / 'reviews.json')
     if review.get('preflight') != 'pass' or review.get('fingerprint') != fingerprint(root, project, data):
         raise ValueError('生成前审查缺失或已过期，请重新审查')
+    if project.get('review_policy') == 'staged':
+        from review import stage_status
+        missing=[s for s in ('script','art','director','preflight') if stage_status(root,project,data,s)!='pass']
+        if missing:
+            raise ValueError('分阶段审查缺失或过期：'+', '.join(missing))
 
 
 @contextlib.contextmanager

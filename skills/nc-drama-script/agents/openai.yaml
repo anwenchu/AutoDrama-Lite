@@ -1,0 +1,4 @@
+interface:
+  display_name: "短剧编剧"
+  short_description: "创作或修改 AI 剧情短剧的故事、人物动机、动作节拍和旁白对白；不负责运镜、出图、视频请求或剪辑。"
+  default_prompt: "使用 $nc-drama-script，完成当前短剧项目中属于你的专业环节，并报告产物、问题和下一步。"

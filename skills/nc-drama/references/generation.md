@@ -21,3 +21,11 @@ POST /v1/videos/generations 返回 request_id；GET /v1/videos/{request_id} 得 
 下载失败保留远端 ID，重跑 download，URL 过期可重新 poll。提交超时/崩溃留 submitting/submission_unknown，不能自动重提：先控制台核查已有任务，有 ID 后在 tasks.json 对应记录补 remote_id/status=submitted，再 poll；查明没受理后才能显式创建新尝试，不删除历史冒充新任务。--retake 是明确新生成，可能再次计费。
 
 无 API 可 export 提示词并 import PROJECT S001 VIDEO；导入也要媒体验证与选片。串行操作、无常驻 worker，下次会话恢复已有任务即可。保留旧 generic JSON bridge 兼容旧项目，但无需新建供应商架构。
+
+## 修复后的费用与恢复行为
+
+每次submit/generate先执行结构化授权和报价检查，再写charges.json预留费用，最后请求API。budget_note只供说明，不能授权。价格未知/过期、未授权或余额不足会在联网前停止。见runtime.md。
+
+401/400/403/422/429等明确拒绝记submission_rejected，修正后可显式重试；超时/408/5xx仍视为结果不明。所有费用预留保守保留，核实账单后才能settle，不自动假定失败免费。
+
+poll/download依靠保存的任务和provider快照，不依赖当前首帧仍存在。用 --take ID 可恢复历史任务；用recover和已核实远端ID处理未知任务，不需手改JSON。

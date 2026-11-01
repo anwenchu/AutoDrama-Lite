@@ -54,7 +54,7 @@ def generate(root, p, data, only=None):
             planned = max(5, math.ceil(lead + cached['duration'] + tail))
             if planned > p['max_shot_seconds']:
                 raise OverflowError(s['id'] + ' 已缓存旁白超过上限，请拆镜，不重新配音')
-            s['seconds'] = planned
+            s['seconds'] = max(s.get('seconds', 0), planned)
             save(root / 'shots.json', data)
             print(s['id'], '配音缓存有效')
             continue
@@ -79,7 +79,7 @@ def generate(root, p, data, only=None):
         planned = max(5, math.ceil(lead + duration + tail))
         # Always preserve successful speech even when a sentence must be split.
         if planned <= p['max_shot_seconds']:
-            s['seconds'] = planned
+            s['seconds'] = max(s.get('seconds', 0), planned)
         save(root / 'shots.json', data)
         if planned > p['max_shot_seconds']:
             raise ValueError(s['id'] + ' 旁白超过单镜时长，配音已保留，请拆镜后继续')

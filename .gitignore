@@ -4,3 +4,11 @@ __pycache__/
 .venv/
 projects/
 work/
+
+# Local credentials and transient caches
+.env.*
+!.env.example
+.envrc
+.DS_Store
+.pytest_cache/
+.cache/

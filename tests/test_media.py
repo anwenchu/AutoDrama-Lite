@@ -59,7 +59,9 @@ class RealRenderTest(unittest.TestCase):
             save(root/'shots.json', data)
             save(root/'tasks.json', {'takes':[{'id':'T1','shot_id':'S001','status':'approved',
                  'fingerprint':inputs(root,p,s),'file':'videos/test.mp4','sha256':file_hash(source)}]})
-            save(root/'reviews.json', {'fingerprint':fingerprint(root,p,data),'preflight':'pass'})
+            from review import record
+            for stage in ('script','art','director','preflight'):
+                record(root,p,data,stage,'pass','技术测试夹具的结构和时间轴已核对',[])
             with patch.object(edit, 'probe', return_value={'duration':2,'audio':False}), contextlib.redirect_stdout(io.StringIO()):
                 out = edit.render(root,p,data)
             self.assertEqual(read(out.with_suffix('.json'))['subtitles'], 'burned_ass_and_sidecars')
@@ -100,7 +102,9 @@ class RealRenderTest(unittest.TestCase):
                     'required_beats': ['B001', 'B002'], 'shots': shots}
             save(root / 'shots.json', data)
             save(root / 'tasks.json', {'takes': takes})
-            save(root / 'reviews.json', {'fingerprint': fingerprint(root, p, data), 'preflight': 'pass'})
+            from review import record
+            for stage in ('script','art','director','preflight'):
+                record(root,p,data,stage,'pass','技术测试夹具的结构和时间轴已核对',[])
             # Actual FFprobe binary unavailable here; only probing is substituted.
             with patch.object(edit, 'probe', side_effect=lambda path: {'duration': 2 if 'final-' in str(path) else 1,
                                                                       'audio': Path(path).name == '1.mp4'}), \

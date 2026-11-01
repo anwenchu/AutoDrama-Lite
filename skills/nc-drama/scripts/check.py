@@ -18,6 +18,8 @@ def init(root):
          'tts': {'voice': 'zh-CN-XiaoxiaoNeural', 'rate': '+0%', 'lead_seconds': .2, 'tail_seconds': .3},
          'subtitles': {'font': 'PingFang SC', 'font_size': 38, 'max_chars': 16, 'burn': True},
          'bgm': None,
+         'budget': {'authorized': False, 'limit_usd': '0'},
+         'review_policy': 'staged',
          'budget_note': '未授权付费生成；先完成创作与提示词'})
     (root / 'source.md').write_text('# 原始故事\n', encoding='utf-8')
     (root / 'script.md').write_text('# 剧本\n\n请编写有 B001 等节拍编号的剧本。\n', encoding='utf-8')

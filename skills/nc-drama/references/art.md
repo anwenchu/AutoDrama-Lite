@@ -25,3 +25,7 @@ art.py bind PROJECT F001 S001         # 绑定到视频镜头
 generate 默认 xAI 图片 API，单张低质量档起步，实际画质不足再升级 provider.image_quality。使用真实 API 前核实价格、用户预算，不自动批量多抽。可以由会话可用的其他出图工具生成后 import；不依赖 Midjourney 自动化。脚本调用 xAI 是本地 HTTP 客户端，不需 imagegen 技能；如果使用会话的 imagegen 工具，遵守该工具及对应 skill。
 
 所有候选保留，approve 记录真实图片检查，不代表算法保证身份一致。引用的图或设定变化，派生首帧及其视频需重新核对；程序拒绝过期美术引用。生成成功但下载/解码失败用 download，不再次付费生成。提交结果不明先核查，不删除候选记录重试。
+
+首帧重新bind会替换当前frame引用，旧文件进入frame_history；不会把两个首帧同时当成当前首帧。--candidate ID 可以选择历史候选。
+
+图片结果不明时，核实已有结果地址后 `art.py recover PROJECT ASSET --candidate ID --result-url URL --note 证据`，再download；只有供应商明确证实未受理时才 `resolve-rejected ... --note 证据`。恢复/下载不依赖已被修改的上游参考图；重新批准仍检查当前输入。

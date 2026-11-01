@@ -1,4 +1,4 @@
 interface:
-  display_name: "AI 短剧工作流"
-  short_description: "个人旁白短剧：定妆美术、导演分镜、Grok 视频、配音字幕与自动合成"
-  default_prompt: "使用 $nc-drama，根据我的故事制作旁白驱动的短剧，先完成剧本、角色定妆与分镜计划。"
+  display_name: "短剧制作总控"
+  short_description: "协调短剧专业技能，读取阶段进度、阻塞和预算，继续任务与交接"
+  default_prompt: "使用 $nc-drama，查看当前短剧的实际进度、阻塞原因和下一步。"
