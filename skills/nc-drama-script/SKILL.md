@@ -21,7 +21,7 @@ description: 创作或修改 AI 剧情短剧的故事、人物动机、动作节
 
 常规入口先读[共享运行与阶段交接](../nc-drama/references/runtime.md)。共用同级 nc-drama/scripts，缺件时说明，禁止复制引擎或另建状态。
 
-先核对原始故事、创作需求、已有 script.md 和人物表。普通看板项目设有 `api_seconds` 时按[先预剪再分条](../nc-drama/references/automatic-mode.md#先预剪再分条)与导演对戏。对白、听者反应、动作和画面信息共同决定节奏，生成规格不决定台词长度。未设该字段时沿用原目标时长。读 [编剧规则](../nc-drama/references/writing.md) 和 [审查标准](../nc-drama/references/review.md)。
+先核对原始故事、创作需求、已有 script.md 和人物表。普通看板项目设有 `api_seconds` 时按[先预剪再分条](../nc-drama/references/automatic-mode.md#先预剪再分条)与导演对戏。对白、听者反应、动作和画面信息共同决定节奏，生成规格不决定台词长度。动态档先排演自然读速、停顿和画面内并行动作，原片秒数留给分镜阶段计算。未设该字段时沿用原目标时长。读 [编剧规则](../nc-drama/references/writing.md) 和 [审查标准](../nc-drama/references/review.md)。
 
 当品牌产品操作承担关键因果时，参考 [产品操作与道具闭环](../nc-drama/references/product-action.md)，把结果写成可见的操作和反馈；不以旁白、榜单代替全部关键事件。
 
