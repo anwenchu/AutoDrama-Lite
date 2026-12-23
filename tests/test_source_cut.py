@@ -216,4 +216,65 @@ class CutPlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'正式验收'):
             edit.render(self.root,self.p,self.data,preview=False,decisions=self.dec)
 
+    def test_selection_copies_only_pinned_shots_and_rebases_timeline(self):
+        self.data['shots'][1].update(selected_take='other', edit={'in':.25,'out':1.75})
+        self.p['target_seconds'] = edit.sync_timeline(self.data)
+        job = 'j' + '1'*32
+        out = self.root/'outputs'/f'preview-{job}.mp4'
+        for mode in ('native','narration','external'):
+            self.p['audio_mode'] = mode
+            original = copy.deepcopy((self.p, self.data, self.dec))
+            with patch.object(edit,'render',return_value=out) as render:
+                self.assertEqual(edit.render_selection(self.root,self.p,self.data,self.dec['clips'][1:],job),out)
+            _,project,subset = render.call_args.args
+            kwargs = render.call_args.kwargs
+            self.assertEqual((project['audio_mode'],project['target_seconds']),(mode,1.5))
+            self.assertEqual((kwargs['preflight_shots'],kwargs['preview'],kwargs['preview_job_id']),(['B'],True,job))
+            shot, = subset['shots']
+            self.assertEqual((shot['selected_take'],shot['timeline']),('T1',{'start':0,'end':1.5}))
+            shot['edit']['in'] = 0
+            project['auto_flow'].clear()
+            self.assertEqual((self.p,self.data,self.dec),original)
+
+    def test_selection_rejects_empty_missing_reordered_duplicate_or_changed_takes(self):
+        a,b = self.dec['clips']
+        self.p.update(width=720,height=1280)
+        save(self.root/'tasks.json',{'takes':self.tasks})
+        with patch.object(edit,'run',side_effect=AssertionError):
+            for seq in ([],[dict(a,shot='unknown')],[b,a],[a,a],[dict(a,take='T1')],[dict(a,source_sha256='0'*64)]):
+                with self.subTest(seq=seq), self.assertRaises(ValueError):
+                    edit.render_selection(self.root,self.p,self.data,seq,'j'+'2'*32)
+            with patch.object(edit,'probe',return_value={'duration':2.8,'audio':True}):
+                with self.assertRaisesRegex(ValueError,'禁止补帧'):
+                    edit.render_selection(self.root,self.p,self.data,[a],'j'+'3'*32)
+        self.assertFalse((self.root/'outputs').exists())
+
+    def test_selection_splices_external_mix_by_original_rendered_frames_without_touching_it(self):
+        self.p.update(width=720,height=1280,audio_mode='external')
+        self.data['shots'].insert(0,{'id':'intro','seconds':1.03})
+        self.data['shots'].insert(2,{'id':'gap','seconds':2.03})
+        save(self.root/'tasks.json',{'takes':self.tasks})
+        mix = self.root/'audio/mix.wav'
+        mix.parent.mkdir()
+        mix.write_bytes(b'opaque mix')
+        def stop_at_mix(args, **_):
+            if args[-1].endswith('/mixed.mp4'):
+                raise ValueError('stop at mix')
+        with patch.object(edit,'run',side_effect=stop_at_mix) as command, \
+                patch.object(edit,'compile_graphics',return_value=None), \
+                patch.object(edit,'probe',return_value={'duration':3,'audio':True}), \
+                patch.object(edit,'frame_count',side_effect=[72,48]), \
+                patch.object(edit,'audio_duration',return_value=8):
+            with self.assertRaisesRegex(ValueError,'stop at mix'):
+                edit.render_selection(self.root,self.p,self.data,self.dec['clips'],'j'+'4'*32)
+        args = command.call_args.args[0]
+        graph = args[args.index('-filter_complex')+1]
+        self.assertIn('atrim=start=1.000000000:duration=3.000000000',graph)
+        self.assertIn('atrim=start=6.000000000:duration=2.000000000',graph)
+        self.assertIn('concat=n=2:v=0:a=1[cut]',graph)
+        self.assertEqual(mix.read_bytes(),b'opaque mix')
+        self.assertFalse((self.root/'outputs').exists())
+        with patch.object(edit,'audio_duration',return_value=7.5), self.assertRaisesRegex(ValueError,'未覆盖'):
+            edit._mix_selection({'B':{'mix_start':6}},[{'shot':'B','duration':2}],mix)
+
 if __name__=='__main__':unittest.main()

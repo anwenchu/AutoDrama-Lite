@@ -1,5 +1,6 @@
 """Plan or render a local cut from existing native-dialogue, narrated or mixed takes."""
 import argparse
+from copy import deepcopy
 import json
 import re
 from pathlib import Path
@@ -8,7 +9,7 @@ import tempfile
 from common import (read, save, load, inputs, preflight, lock, local, probe,
                     file_hash, binary, run, stamp, audio_duration)
 from speech import checked_speech, read_words
-from timing import voice_segments, timeline_errors, shot_frames, validate_api_timeline
+from timing import voice_segments, timeline_errors, shot_frames, sync_timeline, validate_api_timeline
 from graphics import compile_graphics
 import source_cut
 
@@ -56,7 +57,56 @@ def preview_source(root, tasks, shot_id, required, start, duration, ff, *, requi
     return None, None, None, failures
 
 
-def render(root, p, data, preview=False, burn=True, preflight_shots=None, preview_job_id=None, decisions=None):
+def render_selection(root, p, data, sequence, preview_job_id):
+    """Render only the pinned takes in film order. The caller holds the project lock."""
+    if not sequence or not isinstance(preview_job_id, str) or not re.fullmatch(r'j[0-9a-f]{32}', preview_job_id):
+        raise ValueError('局部剪辑需要选定镜头和唯一预览任务编号')
+    picks = {}
+    for row in sequence:
+        if (not isinstance(row, dict)
+                or not all(isinstance(row.get(k), str) and row[k] for k in ('shot', 'take', 'source_sha256'))
+                or not re.fullmatch(r'[0-9a-f]{64}', row['source_sha256']) or row['shot'] in picks):
+            raise ValueError('局部剪辑的镜头、原片或摘要无效，不能重复选镜')
+        picks[row['shot']] = dict(row)
+    selected = []
+    cursor = 0
+    for shot in data['shots']:
+        pick = picks.get(shot['id'])
+        if pick:
+            selected.append(dict(shot, selected_take=pick['take']))
+            pick['mix_start'] = cursor / p['fps']
+        if p['audio_mode'] == 'external':
+            # The full mix follows the actual rendered frames, not unrounded edit spans.
+            cursor += shot_frames(shot, p['fps'])
+    ids = list(picks)
+    if not ids or [s['id'] for s in selected] != ids:
+        raise ValueError('局部剪辑镜头缺失或顺序与原片不符')
+    subset = deepcopy(dict(data, shots=selected))
+    project = deepcopy(p)
+    project['target_seconds'] = sync_timeline(subset)
+    return render(root, project, subset, preview=True, preflight_shots=ids,
+                  preview_job_id=preview_job_id, selection=picks)
+
+
+def _mix_selection(selection, clips, mix):
+    """Map each clip to its original range in the full external soundtrack."""
+    available = audio_duration(mix)
+    count = len(clips)
+    graph = [f'[1:a]asplit={count}' + ''.join(f'[s{i}]' for i in range(count))]
+    for i, clip in enumerate(clips):
+        start = selection[clip['shot']]['mix_start']
+        duration = clip['duration']
+        if start + duration > available + 1e-6:
+            raise ValueError(clip['shot'] + ' 原混音未覆盖选中片段')
+        graph.append(f'[s{i}]atrim=start={start:.9f}:duration={duration:.9f},asetpts=PTS-STARTPTS[a{i}]')
+    graph.append(''.join(f'[a{i}]' for i in range(count)) + f'concat=n={count}:v=0:a=1[cut]')
+    return ['-filter_complex', ';'.join(graph), '-map', '[cut]']
+
+
+def render(root, p, data, preview=False, burn=True, preflight_shots=None, preview_job_id=None, decisions=None,
+           *, selection=None):
+    if selection is not None and (not preview or not preview_job_id or list(selection) != preflight_shots):
+        raise ValueError('选段仅限指定镜头的本地预览')
     if decisions is not None and (not preview or preflight_shots is not None):
         raise ValueError('选剪决定仅用于单独试剪，不可替代正式验收或指定序列')
     if preview_job_id is not None and (not preview or not re.fullmatch(r'j[0-9a-f]{32}', preview_job_id)):
@@ -97,6 +147,12 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
         temp = Path(temp)
         for i, s in enumerate(data['shots']):
             t = next((t for t in tasks if t['id'] == s.get('selected_take')), None)
+            pick = selection[s['id']] if selection is not None else None
+            if pick and (not t or t['id'] != pick['take'] or t.get('shot_id') != s['id']
+                         or t.get('status') not in ('downloaded', 'approved')
+                         or t.get('sha256') != pick['source_sha256']
+                         or sum(item['id'] == t['id'] for item in tasks) != 1):
+                raise ValueError(s['id'] + ' 指定原片缺失、不唯一或摘要已变化')
             start = float(s.get('edit', {}).get('in', 0))
             frames = shot_frames(s, fps)
             decision = plan['clips'][i] if plan else None
@@ -113,7 +169,7 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
                     raise ValueError(s['id'] + ' 缺少明确指定的候选')
                 t, source, candidate_meta, failures = preview_source(
                     root, tasks, s['id'], required, start, duration, ff,
-                    require_full=p.get('api_seconds') is not None)
+                    require_full=bool(pick) or p.get('api_seconds') is not None)
                 valid = bool(t)
             else:
                 if preview and t is None:
@@ -122,7 +178,9 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
                 if valid:
                     source = local(root, t['file'])
                     valid = source.is_file() and file_hash(source) == t['sha256']
-            if decision and (not valid or t['id']!=decision['take'] or t['sha256']!=decision['source_sha256']):
+            required_clip = decision or pick
+            if required_clip and (not valid or t['id'] != required_clip['take']
+                                  or t['sha256'] != required_clip['source_sha256']):
                 raise ValueError(s['id'] + ' 选剪原片不可用，禁止回退或生成占位')
             if not preview and (not valid or t['status'] != 'approved'):
                 raise ValueError(s['id'] + ' 缺少当前版本的已审查素材')
@@ -146,7 +204,7 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
                         risks.append('unverified_input')
                         preview_issues.append('无法核实素材输入版本')
                 meta = candidate_meta if auto_preview else probe(source)
-                if (decision or p.get('api_seconds') is not None) and end > meta['duration'] + 1e-6:
+                if (required_clip or p.get('api_seconds') is not None) and end > meta['duration'] + 1e-6:
                     raise ValueError(s['id'] + ' 选剪原片时长不足，禁止补帧')
                 if end > meta['duration'] + .02:
                     if not auto_preview or start >= meta['duration']:
@@ -256,12 +314,13 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
              '-c:v', 'copy', '-c:a', 'aac', '-ar', '48000', str(joined)])
         total = sum(c['duration'] for c in manifest)
         if p['audio_mode'] == 'external':
-            mix = root / 'audio' / 'mix.wav'
-            if not mix.exists() or audio_duration(mix) + .02 < total:
+            mix = local(root, 'audio/mix.wav')
+            if not mix.is_file() or (selection is None and audio_duration(mix) + .02 < total):
                 raise ValueError('external 路线需要覆盖全片的 audio/mix.wav')
+            audio = _mix_selection(selection, manifest, mix) if selection is not None else ['-map', '1:a']
             mixed = temp / 'mixed.mp4'
             run([ff, '-v', 'error', '-nostdin', '-y', '-i', str(joined), '-i', str(mix),
-                 '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-c:a', 'aac', '-t', str(total), str(mixed)])
+                 '-map', '0:v', *audio, '-c:v', 'copy', '-c:a', 'aac', '-t', str(total), str(mixed)])
             joined = mixed
         if p.get('bgm'):
             bgm = p['bgm']

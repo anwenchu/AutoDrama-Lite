@@ -443,13 +443,79 @@ def metrics(root, p, data):
             'limitation':'未审查仍留在分母；版本变更会改变队列。逐镜通过不代表整片通过；不能据此宣称跨项目成片率。'}
 
 
+def _selected_shots(root, data, requested):
+    """Keep the real board order and both cuts. Never construct a new adjacency."""
+    board = data['shots']
+    ids = [s.get('id') for s in board]
+    if (not requested or not all(isinstance(sid, str) and sid.strip() for sid in ids)
+            or len(set(ids)) != len(ids) or len(set(requested)) != len(requested)
+            or requested[0] not in ids):
+        raise ValueError('--shots 需要真实、唯一的镜号')
+    start = ids.index(requested[0])
+    end = start + len(requested)
+    if ids[start:end] != requested:
+        raise ValueError('--shots 镜号必须存在且按片序连续，不得错序或跳镜')
+
+    selected = set(requested)
+    links = (_plan(root) or {}).get('handoffs', [])
+    if not isinstance(links, list) or not all(isinstance(h, dict) for h in links):
+        raise ValueError('handoffs 需要按片序列出相邻接切')
+    touching = [h for h in links if h.get('from') in selected or h.get('to') in selected]
+    frame = ids[max(0, start-1):end+1]
+    if [(h.get('from'), h.get('to')) for h in touching] != list(zip(frame, frame[1:])):
+        raise ValueError('缺少或错排本段及相邻镜头的 handoffs，不能跳过真实接切')
+    # cuts() checks the selected prompts and states. Neighbours may still be
+    # paper plans, so check an available boundary state without demanding a prompt.
+    boundaries = {}
+    if start:
+        boundaries[ids[start-1]] = board[start-1].get('end_state')
+    if end < len(ids):
+        boundaries[ids[end]] = board[end].get('start_state')
+    for link in touching:
+        left, right = link['from'], link['to']
+        require_text(link, ('type',), f'{left}→{right}')
+        if link['type'] == 'continuous':
+            match = link.get('match')
+            for sid, key in ((left, 'end_state'), (right, 'start_state')):
+                state = boundaries.get(sid)
+                if state and match and match not in state:
+                    raise ValueError(f'{left}→{right} 相邻镜头 {key} 与接切状态「{match}」不符')
+    return dict(data, shots=board[start:end]), boundaries
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('enable', 'validate', 'compile', 'binding', 'assess', 'metrics', 'audit-prompts'))
     parser.add_argument('project')
-    parser.add_argument('--stage', choices=CRITERIA, default='script')
+    parser.add_argument('--stage', choices=CRITERIA)
+    parser.add_argument('--shots', nargs='+', action='extend', metavar='ID',
+                        help='按片序指定连续镜号，仅供导演验证及提示词诊断，不能登记全片通过')
     parser.add_argument('--file', help='项目内创作审查JSON路径')
     args = parser.parse_args()
+    if args.shots is not None:
+        if args.file is not None or not ((args.command == 'validate' and args.stage == 'director')
+                                         or (args.command == 'audit-prompts' and args.stage is None)):
+            parser.error('--shots 只可用于 validate --stage director 或 audit-prompts')
+        root, p, data = load(args.project)
+        selected, boundaries = _selected_shots(root, data, args.shots)
+        note = '仅供所选镜头诊断，不代表全片通过，不登记审查结果。'
+        if args.command == 'validate':
+            validate(root, p, selected, 'director')
+            print('、'.join(args.shots) + ' 结构已核对。' + note)
+        else:
+            if not film_story.enabled(p):  # Film story audits read the full contract in _screen_plan.
+                contract(root, p)
+            report = audit_prompts(root, p, selected)
+            for cut in report['cuts']:
+                if cut['from'] in boundaries:
+                    cut['end_state'] = boundaries[cut['from']]
+                if cut['to'] in boundaries:
+                    cut['start_state'] = boundaries[cut['to']]
+            report['scope'] = dict(shots=args.shots, diagnostic_only=True)
+            report['note'] = note + report['note']
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    args.stage = args.stage or 'script'
     root, p, data = load(args.project)
     if args.command == 'audit-prompts':
         print(json.dumps(audit_prompts(root,p,data),ensure_ascii=False,indent=2))
