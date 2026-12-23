@@ -1,23 +1,90 @@
-"""Render narration-first shorts: trim, voice, SFX, ducked BGM, ASS subtitles."""
+"""Plan or render a local cut from existing native-dialogue, narrated or mixed takes."""
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 import shutil
 import tempfile
 from common import (read, save, load, inputs, preflight, lock, local, probe,
                     file_hash, binary, run, stamp, audio_duration)
-from speech import checked_speech
+from speech import checked_speech, read_words
+from timing import voice_segments, timeline_errors, shot_duration
+from graphics import compile_graphics
+import source_cut
 
 
-def render(root, p, data, preview=False, burn=True):
-    preflight(root, p, data)
+def frame_count(path):
+    # The intermediate H.264 files and copied MP4s store one picture per packet.
+    raw = run([binary('ffprobe'), '-v', 'error', '-count_packets', '-select_streams', 'v:0',
+               '-show_entries', 'stream=nb_read_packets', '-of', 'json', str(path)])
+    count = int(json.loads(raw)['streams'][0]['nb_read_packets'])
+    if count < 1:
+        raise ValueError('剪辑产物没有视频帧')
+    return count
+
+
+def preview_source(root, tasks, shot_id, required, start, duration, ff):
+    """Ordinary previews fall back. An explicit sequence never changes the requested take."""
+    failures = 0
+    candidates = [item for item in tasks if item.get('id') == required] if required else reversed(tasks)
+    if required and len(candidates) != 1:
+        raise ValueError(shot_id + ' 指定候选不存在或不唯一')
+    for item in candidates:
+        if (item.get('shot_id') != shot_id or item.get('status') not in ('downloaded', 'approved')
+                or not item.get('id') or not item.get('file') or not item.get('sha256')):
+            continue
+        try:
+            path = local(root, item['file'])
+            if not path.is_file() or file_hash(path) != item['sha256']:
+                continue
+            meta = probe(path)
+            if meta['duration'] <= start:
+                continue
+            run([ff, '-v', 'error', '-nostdin', '-xerror', '-ss', str(start),
+                 '-i', str(path), '-t', str(duration), '-map', '0:v:0', '-map', '0:a:0?', '-f', 'null', '-'])
+        except (ValueError, OSError, KeyError, TypeError):
+            failures += 1
+            continue
+        return item, path, meta, failures
+    if required:
+        raise ValueError(shot_id + ' 指定候选不可用，未改选其他版本')
+    return None, None, None, failures
+
+
+def render(root, p, data, preview=False, burn=True, preflight_shots=None, preview_job_id=None, decisions=None):
+    if decisions is not None and (not preview or preflight_shots is not None):
+        raise ValueError('选剪决定仅用于单独试剪，不可替代正式验收或指定序列')
+    if preview_job_id is not None and (not preview or not re.fullmatch(r'j[0-9a-f]{32}', preview_job_id)):
+        raise ValueError('剪辑任务编号仅适用于本地预览')
+    if not preview and preflight_shots is not None:
+        raise ValueError('正式导出必须完成全片预审，不能使用局部范围')
+    if timeline_errors(data):
+        raise ValueError('; '.join(timeline_errors(data)))
+    from auto_flow import enabled as auto_enabled
+    auto_preview = preview and auto_enabled(p)
+    if not auto_preview:
+        preflight(root, p, data, shot_ids=preflight_shots)
     from review import post_inputs
-    input_snapshot = post_inputs(root,p,data)
+    # A provisional preview deliberately permits missing/stale inputs, so it is never a final review fingerprint.
+    input_snapshot = None if auto_preview else post_inputs(root,p,data)
     tasks = read(root / 'tasks.json')['takes']
+    plan = source_cut.plan(root,p,data,tasks,decisions) if decisions is not None else None
+    if not preview:
+        for s in data['shots']:
+            t = next((t for t in tasks if t['id'] == s.get('selected_take')), None)
+            if not t or t['status'] != 'approved':
+                raise ValueError(s['id'] + ' 缺少当前版本的已审查素材')
+        from workflow import require_delivery
+        require_delivery(root, p, data)
     manifest = []
-    tag = ('preview-' if preview else 'final-') + stamp()
+    tag = ('preview-' if preview else 'final-') + (preview_job_id or stamp())
     out = root / 'outputs' / (tag + '.mp4')
+    if out.parent.resolve() != root.resolve() / 'outputs':
+        raise ValueError('输出目录异常')
+    for item in (out, out.with_suffix('.json'), out.with_suffix('.part.mp4'), out.with_suffix('.json.tmp')):
+        if item.exists() or item.is_symlink():
+            raise ValueError('该剪辑任务已有输出，禁止覆盖')
     ff = binary('ffmpeg')
     w, h, fps = p['width'], p['height'], p['fps']
     narration = p['audio_mode'] == 'narration'
@@ -25,40 +92,108 @@ def render(root, p, data, preview=False, burn=True):
         temp = Path(temp)
         for i, s in enumerate(data['shots']):
             t = next((t for t in tasks if t['id'] == s.get('selected_take')), None)
-            if preview and t is None:
-                t = next((t for t in reversed(tasks) if t['shot_id'] == s['id'] and t.get('file')), None)
-            valid = bool(t and t['fingerprint'] == inputs(root, p, s))
-            if valid:
-                source = local(root, t['file'])
-                valid = source.is_file() and file_hash(source) == t['sha256']
+            start = float(s.get('edit', {}).get('in', 0))
+            frames = math.floor(shot_duration(s) * fps + .001)
+            decision = plan['clips'][i] if plan else None
+            if decision:
+                start, frames = decision['in'], decision['frame_count']
+                t = next(t for t in tasks if t['id'] == decision['take'])
+            if frames <= 0:
+                raise ValueError(s['id'] + ' 镜段不足一帧')
+            duration = frames / fps
+            end = start + duration
+            decode_failures = 0
+            if auto_preview:
+                explicit = s['id'] in (preflight_shots or ())
+                required = decision['take'] if decision else (s.get('selected_take') if explicit else None)
+                if explicit and not required:
+                    raise ValueError(s['id'] + ' 缺少明确指定的候选')
+                t, source, candidate_meta, decode_failures = preview_source(
+                    root, tasks, s['id'], required, start, duration, ff)
+                valid = bool(t)
+            else:
+                if preview and t is None:
+                    t = next((t for t in reversed(tasks) if t['shot_id'] == s['id'] and t.get('file')), None)
+                valid = bool(t and t['fingerprint'] == inputs(root, p, s))
+                if valid:
+                    source = local(root, t['file'])
+                    valid = source.is_file() and file_hash(source) == t['sha256']
+            if decision and (not valid or t['id']!=decision['take'] or t['sha256']!=decision['source_sha256']):
+                raise ValueError(s['id'] + ' 选剪原片不可用，禁止回退或生成占位')
             if not preview and (not valid or t['status'] != 'approved'):
                 raise ValueError(s['id'] + ' 缺少当前版本的已审查素材')
             command = [ff, '-v', 'error', '-nostdin', '-y']
-            start = float(s.get('edit', {}).get('in', 0))
+            risks, padding = [], []
+            placeholder_kind = None
+            preview_issues = []
+            if decode_failures:
+                risks.append('decode_failure')
+                preview_issues.append('较新视频解码失败，预览沿用上一版' if valid else '视频解码失败，预览使用占位画面')
+            video_padding = 0
             if valid:
-                meta = probe(source)
-                end = s.get('edit', {}).get('out')
-                # Default to planned shot length, avoiding unplanned tail padding from generated files.
-                end = min(meta['duration'], start + s['seconds']) if end is None else float(end)
-                if not 0 <= start < end <= meta['duration'] + .02:
-                    raise ValueError(s['id'] + ' 入出点超出实际素材')
-                duration = math.floor((end - start) * fps + .001) / fps
+                if auto_preview:
+                    try:
+                        if t.get('fingerprint') != inputs(root,p,s):
+                            risks.append('stale_input')
+                            preview_issues.append('素材不属于当前输入版本')
+                    except (OSError, ValueError, KeyError):
+                        risks.append('unverified_input')
+                        preview_issues.append('无法核实素材输入版本')
+                meta = candidate_meta if auto_preview else probe(source)
+                if decision and end > meta['duration'] + 1e-6:
+                    raise ValueError(s['id'] + ' 选剪原片时长不足，禁止补帧')
+                if end > meta['duration'] + .02:
+                    if not auto_preview or start >= meta['duration']:
+                        raise ValueError(s['id'] + ' 素材短于计划或入出点越界，请重排并重算时间轴，不自动缩短')
+                    video_padding = end - meta['duration']
+                    risks.append('padded')
+                    padding.append({'start': round(meta['duration'] - start, 6), 'end': duration})
+                    preview_issues.append('视频短于计划，预览以末帧占位补足')
                 command += ['-ss', str(start), '-i', str(source)]
+                if p['audio_mode'] == 'native' and s.get('dialogue') and not meta['audio'] and not auto_preview:
+                    raise ValueError(s['id'] + ' 原生对白素材没有音轨，禁止静音导出')
                 native_audio = meta['audio'] and p['audio_mode'] == 'native'
+                if p.get('creative_version') == 2 and p['audio_mode']=='native' and not decision:
+                    try:
+                        source_cut.protect_dialogue(s, start, end, meta['duration'] if native_audio else 0)
+                    except ValueError as exc:
+                        if not auto_preview:
+                            raise
+                        risks.append('dialogue_window')
+                        preview_issues.append(str(exc))
+                if auto_preview and p['audio_mode'] == 'native' and s.get('dialogue') and not meta['audio']:
+                    risks.append('missing_audio')
+                    preview_issues.append('对白镜头没有原声音轨')
             else:
-                duration, native_audio = s['seconds'], False
-                command += ['-f', 'lavfi', '-i', f'color=c=magenta:s={w}x{h}:r={fps}:d={duration}']
-            if duration <= 0:
-                raise ValueError(s['id'] + ' 镜段不足一帧')
+                native_audio = False
+                risks.append('placeholder')
+                frame = None
+                if auto_preview and s.get('first_frame'):
+                    try: frame = local(root, s['first_frame'])
+                    except ValueError: preview_issues.append('首帧路径无效')
+                if frame and frame.is_file():
+                    placeholder_kind = 'first_frame'
+                    command += ['-loop', '1', '-framerate', str(fps), '-i', str(frame)]
+                else:
+                    placeholder_kind = 'missing' if auto_preview else 'legacy_color'
+                    command += ['-f', 'lavfi', '-i', f'color=c=0x24281f:s={w}x{h}:r={fps}:d={duration}']
             filters = []
             next_input = 1
             if narration and s.get('narration'):
-                speech = checked_speech(root, p, s)
-                lead = float(p.get('tts', {}).get('lead_seconds', .2))
-                if lead + speech['duration'] > duration + .02:
-                    raise ValueError(s['id'] + ' 裁切后镜长不足以容纳完整旁白')
+                speech = checked_speech(root, p, s, require_fit=False)
+                segments = voice_segments(p, s, read_words(root, speech), speech['duration'], duration)
                 command += ['-i', str(local(root, speech['file']))]
-                filters.append(f'[1:a]adelay={round(lead*1000)}:all=1,apad,atrim=duration={duration}[voice]')
+                if len(segments) == 1:
+                    sources = ['1:a']
+                else:
+                    sources = [f'part{j}' for j in range(len(segments))]
+                    filters.append('[1:a]asplit=' + str(len(segments)) + ''.join('['+label+']' for label in sources))
+                labels = []
+                for j, (source_label, segment) in enumerate(zip(sources, segments)):
+                    label = f'voice{j}'
+                    filters.append(f"[{source_label}]atrim=start={segment['source_start']}:end={segment['source_end']},asetpts=PTS-STARTPTS,adelay={round(segment['at']*1000)}:all=1,apad=whole_dur={duration}[{label}]")
+                    labels.append('['+label+']')
+                filters.append(''.join(labels) + f'amix=inputs={len(labels)}:duration=longest:normalize=0[voice]')
                 next_input = 2
             elif native_audio:
                 filters.append(f'[0:a]apad,atrim=duration={duration}[voice]')
@@ -78,14 +213,36 @@ def render(root, p, data, preview=False, burn=True):
                 next_input += 1
             filters.append(''.join(audio_labels) + f'amix=inputs={len(audio_labels)}:duration=first:normalize=0,alimiter=limit=0.95[aout]')
             dest = temp / f'{i:04d}.mkv'
+            vf = f'scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}'
+            if video_padding:
+                vf += f',tpad=stop_mode=clone:stop_duration={video_padding}'
+            if placeholder_kind in ('first_frame', 'missing'):
+                if not re.fullmatch(r'[A-Za-z0-9_-]+', s['id']):
+                    raise ValueError('镜头 ID 不合法，不能绘制缺失提示')
+                label = '视频缺失' if placeholder_kind == 'first_frame' else '素材缺失'
+                preview_issues.append(label)
+                vf += f",drawtext=font='PingFang SC':text='{s['id']}  {label}':fontcolor=white:box=1:boxcolor=black@0.6:fontsize={max(14,w//24)}:x=(w-text_w)/2:y=(h-text_h)/2"
+            graphics_path = compile_graphics(p, s, temp / f'graphics-{i:04d}.ass', duration)
+            if graphics_path:
+                vf += ',ass=' + graphics_path.name
             command += ['-filter_complex', ';'.join(filters), '-map', '0:v:0', '-map', '[aout]',
-                        '-t', str(duration), '-vf',
-                        f'scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}',
+                        '-t', str(duration), '-vf', vf,
                         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast',
                         '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', str(dest)]
-            run(command)
+            run(command, cwd=temp)
+            actual_frames = frame_count(dest)
+            if actual_frames != frames:
+                raise ValueError(f"{s['id']} 实际帧数 {actual_frames} 与剪辑计划 {frames} 不符")
             manifest.append({'shot': s['id'], 'take': t['id'] if valid else None,
-                             'in': start if valid else 0, 'duration': duration, 'placeholder': not valid})
+                             'source_path': str(source.relative_to(root.resolve())) if valid else None,
+                             'source_sha256': t['sha256'] if valid else None, 'frame_count': actual_frames,
+                             'input_fingerprint': t.get('fingerprint') if valid else None,
+                             'out': end if valid else duration, 'padding': padding, 'risks': risks,
+                             'in': start if valid else 0, 'duration': duration, 'placeholder': not valid,
+                             'placeholder_kind': placeholder_kind, 'issues': preview_issues,
+                             'review': 'uninspected' if auto_preview else None,
+                             **({'decision': {k:decision[k] for k in ('keep','reason','lines') if k in decision}}
+                                if decision else {})})
         listing = temp / 'concat.txt'
         listing.write_text(''.join(f"file '{i:04d}.mkv'\n" for i in range(len(manifest))))
         joined = temp / 'joined.mp4'
@@ -131,9 +288,16 @@ def render(root, p, data, preview=False, burn=True):
         pending = out.with_suffix('.part.mp4')
         shutil.copyfile(joined, pending)
         probe(pending)
+        actual_total = frame_count(pending)
+        if actual_total != sum(clip['frame_count'] for clip in manifest):
+            raise ValueError('输出帧数与剪辑清单不一致')
         pending.replace(out)
     save(out.with_suffix('.json'), {'preview': preview, 'clips': manifest, 'timeline_duration': total,
+         'manifest_version': 2, 'preview_job_id': preview_job_id, 'fps': fps,
+         'frame_count': actual_total, 'output_sha256': file_hash(out),
          'duration': probe(out)['duration'], 'qc': 'pending', 'subtitles': subtitle_state,
+         'cut_mode': 'source_decisions' if plan else ('rough' if auto_preview else 'sequence' if preview else 'final'),
+         'cut_decisions_sha256': plan['cut_decisions_sha256'] if plan else None,
          'inputs_fingerprint': input_snapshot})
     print(str(out) + '\n导出完成，尚需全片视听检查')
     return out
@@ -143,11 +307,25 @@ def main():
     a = argparse.ArgumentParser(description=__doc__)
     a.add_argument('project')
     a.add_argument('--preview', action='store_true')
+    a.add_argument('--preview-job-id', help='工作台剪辑任务 ID，固定唯一输出，不覆盖旧预览')
     a.add_argument('--no-burn', action='store_true', help='仅导出 ASS/SRT，不烧录')
+    a.add_argument('--plan-only', action='store_true', help='只读核对原片和入出点，输出 JSON，不渲染或改写项目')
+    a.add_argument('--decisions', help='按源文件秒数指定选剪 JSON，- 表示标准输入')
     args = a.parse_args()
-    root, p, data = load(args.project)
+    decisions = source_cut.read_decisions(args.decisions)
+    if args.plan_only:
+        if args.preview or args.preview_job_id:
+            raise ValueError('只读计划不能同时请求渲染')
+        root = Path(args.project).resolve()
+        result = source_cut.plan(root, read(root/'project.json'), read(root/'shots.json'),
+                                 read(root/'tasks.json')['takes'], decisions)
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        return
+    root = Path(args.project).resolve()
     with lock(root):
-        render(root, p, data, args.preview, not args.no_burn)
+        _,p,data = load(root)
+        render(root, p, data, args.preview, not args.no_burn, preview_job_id=args.preview_job_id,
+               decisions=decisions)
 
 
 if __name__ == '__main__':

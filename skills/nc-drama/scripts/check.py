@@ -1,11 +1,12 @@
 """Initialize, validate and export a small drama project; no API calls."""
 import argparse
+import math
 from pathlib import Path
 import re
 from common import read, save, load, file_hash, local, fingerprint, lock
 
 
-def init(root):
+def init(root, creative_policy="enterprise-v1"):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
@@ -14,18 +15,20 @@ def init(root):
         (root / d).mkdir()
     save(root / 'project.json', {'title': root.name, 'target_seconds': 60, 'ratio': '9:16',
          'width': 720, 'height': 1280, 'fps': 24, 'style': '待确定',
-         'audio_mode': 'narration', 'max_shot_seconds': 15, 'characters': [],
+         'audio_mode': 'native', 'story_mode': 'dialogue', 'max_shot_seconds': 15, 'characters': [],
          'tts': {'voice': 'zh-CN-XiaoxiaoNeural', 'rate': '+0%', 'lead_seconds': .2, 'tail_seconds': .3},
          'subtitles': {'font': 'PingFang SC', 'font_size': 38, 'max_chars': 16, 'burn': True},
          'bgm': None,
          'budget': {'authorized': False, 'limit_usd': '0'},
-         'review_policy': 'staged',
+         'review_policy': 'staged', 'creative_policy': creative_policy,
+         **({'creative_version': 2, 'film_review': 1} if creative_policy == 'enterprise-v1' else {}),
          'budget_note': '未授权付费生成；先完成创作与提示词'})
     (root / 'source.md').write_text('# 原始故事\n', encoding='utf-8')
     (root / 'script.md').write_text('# 剧本\n\n请编写有 B001 等节拍编号的剧本。\n', encoding='utf-8')
     save(root / 'shots.json', {'schema_version': 1, 'script_sha256': '', 'required_beats': [], 'shots': []})
     save(root / 'tasks.json', {'takes': []})
     save(root / 'reviews.json', {'fingerprint': '', 'preflight': 'pending', 'findings': []})
+    save(root / 'workflow.json', {'version': 1, 'plan': None, 'grants': [], 'cuts': [], 'reviews': [], 'history': []})
     from grok import DEFAULT
     save(root / 'provider.json', DEFAULT)
     save(root / 'assets.json', {'items': []})
@@ -33,6 +36,12 @@ def init(root):
 
 def validate(root, p, data):
     errors = []
+    from quality import enabled, validate as validate_creative
+    try:
+        if enabled(p):
+            validate_creative(root, p, data, 'director')
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        errors.append('创作交接：' + str(e))
     if p.get('ratio') not in ('9:16', '16:9', '1:1'):
         errors.append('画幅只支持 9:16、16:9、1:1')
     for key in ('width', 'height', 'fps', 'target_seconds', 'max_shot_seconds'):
@@ -48,15 +57,35 @@ def validate(root, p, data):
             errors.append('输出尺寸与 ratio 不一致')
     if p.get('audio_mode') not in ('native', 'external', 'narration'):
         errors.append('audio_mode 只支持 narration/native/external')
+    if p.get('story_mode') not in (None, 'dialogue', 'narrated', 'mixed'):
+        errors.append('story_mode只支持dialogue/narrated/mixed')
     if data.get('script_sha256') != file_hash(root / 'script.md'):
         errors.append('剧本已变化或尚未核对：请复查分镜并更新 script_sha256')
-    shots = data.get('shots', [])
+    from rehearsal import modern
+    from timing import number, shot_duration, source_window, timeline_errors, validate_schedule
+    from graphics import validate_graphics
+    try:
+        errors.extend(timeline_errors(data))
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        errors.append('时间轴错误：' + str(e))
+    post_plan = root / 'post-plan.json'
+    if post_plan.exists():
+        pending = read(post_plan)
+        if pending.get('status') == 'planned_not_implemented' and pending.get('items'):
+            errors.append('关键后期仍为自然语言待办，需落实为可执行graphics/voice_schedule，不能直接生成或导出')
+    from film_story import review_shots
+    shots = review_shots(p, data.get('shots', []))
     if not shots:
         errors.append('分镜为空')
     ids, covered = set(), []
     cast = {c['id'] for c in p.get('characters', [])}
     for s in shots:
         sid = s.get('id', '')
+        try:
+            validate_schedule(s)
+            validate_graphics(s)
+        except (ValueError, KeyError, TypeError) as e:
+            errors.append(sid + ' 后期数据错误：' + str(e))
         if not re.fullmatch(r'[A-Za-z0-9_-]+', sid) or sid in ids:
             errors.append(f'非法或重复镜号 {sid}')
         ids.add(sid)
@@ -87,6 +116,13 @@ def validate(root, p, data):
                         errors.append(f'{sid} 绑定的首帧已换选，请重新 art.py bind')
                 except (ValueError, StopIteration) as e:
                     errors.append(f'{sid} 美术资产 {aid} 未通过或已过期：{e}')
+        if p.get('story_mode') == 'dialogue':
+            if s.get('narration') or s.get('speech') or s.get('voice_schedule'):
+                errors.append(f'{sid} 对白短剧不能保留旁白文字、配音缓存或口播排程')
+            if any(d.get('speaker') == 'VO' for d in s.get('dialogue', [])):
+                errors.append(f'{sid} 对白短剧不能使用VO叙述者')
+        if p.get('audio_mode') != 'narration' and (s.get('speech') or s.get('voice_schedule')):
+            errors.append(f'{sid} 非旁白路线仍有旁白缓存/排程，需先迁移归档')
         if p.get('audio_mode') == 'narration':
             if s.get('dialogue'):
                 errors.append(f'{sid} 旁白模式请将画外台词写 narration，dialogue 留空，避免强制口型')
@@ -99,18 +135,72 @@ def validate(root, p, data):
         for d in s.get('dialogue', []):
             if not d.get('text') or d.get('speaker') not in cast | {'VO'}:
                 errors.append(f'{sid} 对白或说话人非法')
-            if d.get('text') and d['text'] not in s.get('prompt', ''):
-                errors.append(f'{sid} 提示词遗漏原台词')
+            if d.get('delivery') not in (None, 'on_screen', 'offscreen_in_scene'):
+                errors.append(f'{sid} 对白delivery必须区分画内/同场画外')
+            if 'at' in d or 'until' in d:
+                try:
+                    # Native dialogue is timed on the source, not the shortened edit.
+                    limit = number(s['seconds']) if modern(p) and p.get('audio_mode')=='native' else shot_duration(s)
+                    if not 0 <= number(d['at']) < number(d['until']) <= limit + .001:
+                        errors.append(f'{sid} 对白计划窗口超出镜段')
+                except (KeyError,ValueError,TypeError):
+                    errors.append(f'{sid} 对白计划窗口无效')
+            if d.get('text'):
+                try:
+                    from quality import generation_prompt
+                    if d['text'] not in generation_prompt(p, s):
+                        errors.append(f'{sid} 实际视频提示词正文遗漏原台词')
+                except (ValueError, KeyError, TypeError) as e:
+                    errors.append(f'{sid} 视频提示词错误：{e}')
     required = data.get('required_beats', [])
-    if not required or len(required) != len(set(required)) or covered != required:
+    # A script beat may span contiguous shots, with an explicit complete split
+    # contract. Legacy one-shot-per-beat inputs remain valid.
+    groups = []
+    for shot in shots:
+        refs = shot.get('beat_refs', [])
+        if groups and refs == groups[-1][0] and len(refs) == 1:
+            groups[-1][1].append(shot)
+        else:
+            groups.append((refs, [shot]))
+    normalized = []
+    for refs, parts in groups:
+        normalized.extend(refs)
+        split = len(parts) > 1 or any('beat_part' in part for part in parts)
+        if split:
+            if len(refs) != 1 or any(
+                part.get('beat_part') != {'index': index, 'count': len(parts)}
+                or any(type(part.get('beat_part', {}).get(key)) is not int for key in ('index', 'count'))
+                for index, part in enumerate(parts, 1)
+            ):
+                errors.append('节拍拆镜契约须为连续且完整的 beat_part index/count：' + str(refs))
+    if not required or len(required) != len(set(required)) or normalized != required:
         errors.append('节拍覆盖不完整、重复或顺序不一致')
     script_beats = list(dict.fromkeys(re.findall(r'\bB\d{3,}\b', (root / 'script.md').read_text(encoding='utf-8'))))
     if required != script_beats:
         errors.append('required_beats 与剧本实际节拍编号不一致')
     if shots and all(isinstance(s.get('seconds'), (int, float)) for s in shots):
-        total = sum(s['seconds'] for s in shots)
+        if modern(p):
+            # Keep source seconds for generation. The target belongs to the
+            # edit, whose renderer rounds down each retained span to frames.
+            try:
+                fps = number(p.get('fps'))
+                if fps <= 0:
+                    raise ValueError('帧率必须为正数')
+                frames = 0
+                for shot in shots:
+                    start, stop = source_window(shot)
+                    count = math.floor((stop - start) * fps + .001)
+                    if count < 1:
+                        raise ValueError(str(shot.get('id', '')) + ' 镜段不足一帧')
+                    frames += count
+                total = frames / fps
+            except ValueError as exc:
+                errors.append('剪辑时长错误：' + str(exc))
+                total = None
+        else:
+            total = sum(s['seconds'] for s in shots)
         target = p.get('target_seconds')
-        if isinstance(target, (int, float)) and target > 0 and abs(total - target) > target * .2:
+        if total is not None and isinstance(target, (int, float)) and target > 0 and abs(total - target) > target * .2:
             errors.append(f'计划总时长 {total}s 与目标 {target}s 偏差超过 20%，请调整分镜或目标')
     for b in required:
         if not re.search(r'\b' + re.escape(b) + r'\b', (root / 'script.md').read_text(encoding='utf-8')):
@@ -141,7 +231,8 @@ def main():
         preflight(root, p, data)
         with lock(root):
             out = root / 'outputs' / 'prompt-pack.md'
-            out.write_text('\n\n'.join(f"## {s['id']} · {s['seconds']}s\n\n{s['prompt']}\n\n参考：{', '.join(s.get('references', [])) or '无'}" for s in data['shots']), encoding='utf-8')
+            from quality import generation_prompt
+            out.write_text('\n\n'.join(f"## {s['id']} · {s['seconds']}s\n\n{generation_prompt(p, s)}\n\n参考：{', '.join(s.get('references', [])) or '无'}" for s in data['shots']), encoding='utf-8')
         print(out)
     else:
         print('结构检查通过；仍需导演审查和实际视听检查')

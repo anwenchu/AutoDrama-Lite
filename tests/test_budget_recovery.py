@@ -51,12 +51,6 @@ class BudgetRecovery(unittest.TestCase):
         t=read(self.root/'tasks.json')['takes'][0]
         self.assertEqual((t['status'],t['http_status']),('submission_rejected',401))
 
-    def test_image_401_is_rejected_not_ambiguous(self):
-        save(self.root/'assets.json',{'items':[{'id':'C01','kind':'character','prompt':'portrait','references':[]}]})
-        with patch.dict('os.environ',{'TEST_VIDEO_KEY':'fake'}),patch.object(art,'request',side_effect=HTTPError('https://api.test',401,'Unauthorized',{},None)),patch.object(sys,'argv',['art.py','generate',str(self.root),'C01']):
-            with self.assertRaises(ValueError):art.main()
-        self.assertEqual(read(self.root/'assets.json')['items'][0]['candidates'][0]['status'],'submission_rejected')
-
     def test_http_503_stays_unknown_and_keeps_reservation(self):
         with patch.dict('os.environ',{'TEST_VIDEO_KEY':'fake'}),patch.object(video,'request',side_effect=HTTPError('https://api.test',503,'Unavailable',{},None)):
             with self.assertRaises(ValueError):self.cli('submit','S001')

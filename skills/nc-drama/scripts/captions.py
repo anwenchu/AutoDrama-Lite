@@ -1,7 +1,7 @@
 """Build SRT and styled ASS from EdgeTTS word boundaries on the final edit timeline."""
 import re
 from common import read, local
-from speech import checked_speech
+from speech import checked_speech, rendered_words
 
 
 def ass_text(text):
@@ -26,16 +26,16 @@ def make_subtitles(root, p, shots, manifest, output_stem):
             continue
         s = by_id[clip['shot']]
         if s.get('narration'):
-            meta = checked_speech(root, p, s)
-            lead = float(p.get('tts', {}).get('lead_seconds', .2))
-            if lead + meta['duration'] > clip['duration'] + .02:
-                raise ValueError(s['id'] + ' 裁切后镜长放不下旁白，禁止截断声音')
-            words = read(local(root, meta['words_file']))
+            # Reuse the same measured schedule as the audio mixer; no guessed subtitle shifts.
+            words = rendered_words(root, p, s, clip['duration'])
+            lead = 0
+            english = p.get('locale', '').startswith('en') or s.get('voice', p.get('tts', {}).get('voice', '')).startswith('en-')
+            separator = ' ' if english else ''
             group = []
             def emit():
                 if not group:
                     return
-                text = ''.join(w['text'] for w in group)
+                text = separator.join(w['text'] for w in group)
                 # Word boundaries supply measured times; splitting is by semantic token, not invented per-character times.
                 safe = ass_text(text)
                 for keyword in sorted(s.get('highlights', []), key=len, reverse=True):
@@ -45,7 +45,7 @@ def make_subtitles(root, p, shots, manifest, output_stem):
                 end = round((offset + lead + group[-1]['end']) * 1000)
                 subs.append(pysubs2.SSAEvent(start=start, end=end, text=safe))
             for word in words:
-                if group and (sum(len(w['text']) for w in group) + len(word['text']) > limit or word['start'] - group[-1]['end'] > .5):
+                if group and (len(separator.join(w['text'] for w in group + [word])) > limit or word['start'] - group[-1]['end'] > .5):
                     emit()
                     group = []
                 group.append(word)

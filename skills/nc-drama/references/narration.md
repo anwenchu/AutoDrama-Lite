@@ -1,4 +1,6 @@
-# 旁白配音
+# 旁白配音（显式选择的可选路线）
+
+仅audio_mode=narration且非dialogue短剧时使用。原生对白不用本脚本，也不为其预生成EdgeTTS解说。
 
 `python3 BASE/scripts/speech.py PROJECT [--shot S001]`。默认 EdgeTTS zh-CN-XiaoxiaoNeural；project.tts.voice/rate 配置默认音色和语速，shot.voice 可覆写。仅用于旁白/内心独白/画外音；多人要区分音色时拆成独立镜段，不默认加口型。
 

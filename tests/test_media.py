@@ -31,9 +31,9 @@ class RealRenderTest(unittest.TestCase):
         ff = imageio_ffmpeg.get_ffmpeg_exe()
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {'FFMPEG_BIN': ff}):
             root = Path(temp) / 'film'
-            check.init(root)
+            check.init(root, creative_policy=None)
             p = read(root / 'project.json')
-            p.update(width=160, height=284, target_seconds=2)
+            p.update(width=160, height=284, target_seconds=2,audio_mode="narration",story_mode="narrated")
             p['subtitles'].update(font='Arial', font_size=18)
             p['bgm'] = {'file': 'audio/bgm.wav', 'gain': .1}
             save(root / 'project.json', p)
@@ -62,7 +62,7 @@ class RealRenderTest(unittest.TestCase):
             from review import record
             for stage in ('script','art','director','preflight'):
                 record(root,p,data,stage,'pass','技术测试夹具的结构和时间轴已核对',[])
-            with patch.object(edit, 'probe', return_value={'duration':2,'audio':False}), contextlib.redirect_stdout(io.StringIO()):
+            with patch('workflow.require_delivery'), patch.object(edit, 'probe', return_value={'duration':2,'audio':False}), contextlib.redirect_stdout(io.StringIO()):
                 out = edit.render(root,p,data)
             self.assertEqual(read(out.with_suffix('.json'))['subtitles'], 'burned_ass_and_sidecars')
             self.assertEqual(pysubs2.load(str(out.with_suffix('.srt')))[0].start, 300)
@@ -77,7 +77,7 @@ class RealRenderTest(unittest.TestCase):
         ff = imageio_ffmpeg.get_ffmpeg_exe()
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {'FFMPEG_BIN': ff}):
             root = Path(temp) / 'film'
-            check.init(root)
+            check.init(root, creative_policy=None)
             p = read(root / 'project.json')
             p.update(width=160, height=284, target_seconds=2, audio_mode='native')
             save(root / 'project.json', p)
@@ -106,7 +106,7 @@ class RealRenderTest(unittest.TestCase):
             for stage in ('script','art','director','preflight'):
                 record(root,p,data,stage,'pass','技术测试夹具的结构和时间轴已核对',[])
             # Actual FFprobe binary unavailable here; only probing is substituted.
-            with patch.object(edit, 'probe', side_effect=lambda path: {'duration': 2 if 'final-' in str(path) else 1,
+            with patch('workflow.require_delivery'), patch.object(edit, 'probe', side_effect=lambda path: {'duration': 2 if 'final-' in str(path) else 1,
                                                                       'audio': Path(path).name == '1.mp4'}), \
                  patch.object(sys, 'argv', ['edit.py', str(root)]), contextlib.redirect_stdout(io.StringIO()):
                 edit.main()

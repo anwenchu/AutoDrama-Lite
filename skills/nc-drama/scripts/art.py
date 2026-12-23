@@ -1,11 +1,13 @@
-"""Small reusable art library: character/location/prop/frame; import or xAI images."""
+"""Art library: plan GPT Image assets, import, review and bind; Grok is video-only."""
 import argparse
-import base64
+import hashlib
+import json
+import sqlite3
 from pathlib import Path
 import urllib.request
 from common import read, save, load, lock, local, file_hash, digest, stamp
-from grok import data_uri, image_type
-from video import request, urlcheck
+from grok import image_type
+from video import urlcheck
 
 
 def item_for(root, aid):
@@ -36,23 +38,6 @@ def approved_asset(root, p, aid, seen=()):
     return selected
 
 
-def image_body(root, p, item, config):
-    refs = [approved_asset(root, p, aid) for aid in item.get('references', [])]
-    if len(refs) > 5:
-        raise ValueError('当前图片编辑接口最多使用 5 张参考，请精简')
-    body = {'model': config.get('image_model', 'grok-imagine-image-2.0'),
-            'prompt': p.get('style', '') + '\n' + item['prompt'],
-            'aspect_ratio': item.get('ratio', p['ratio']),
-            'response_format': 'b64_json', 'n': 1,
-            'resolution': '1k',
-            'quality': config.get('image_quality', 'low')}
-    if len(refs) == 1:
-        body['image'] = {'url': data_uri(local(root, refs[0]['file']))}
-    elif refs:
-        body['images'] = [{'type': 'image_url', 'url': data_uri(local(root, ref['file']))} for ref in refs]
-    return body, 'https://api.x.ai/v1/images/' + ('edits' if refs else 'generations')
-
-
 def store_image(root, raw, candidate):
     _, ext = image_type(raw)
     dest = root / 'assets' / (candidate['id'] + ext)
@@ -69,63 +54,79 @@ def store_image(root, raw, candidate):
 
 def main():
     a = argparse.ArgumentParser(description=__doc__)
-    a.add_argument('command', choices=['generate', 'download', 'import', 'approve', 'bind', 'status', 'recover', 'resolve-rejected'])
+    a.add_argument('command', choices=['plan', 'generate', 'download', 'import', 'approve', 'bind', 'status', 'recover', 'resolve-rejected'])
     a.add_argument('project')
     a.add_argument('asset_id', nargs='?')
     a.add_argument('value', nargs='?', help='import: 图片路径；bind: 镜号')
     a.add_argument('--note')
+    a.add_argument('--fingerprint', help='import 必填：生成前 art.py plan 返回的 fingerprint')
+    a.add_argument('--flow-plan-id', help='受管项目首帧 import 必填：生成前服务计划 ID')
     a.add_argument('--candidate', help='选择或恢复指定历史候选 ID，默认最新候选')
     a.add_argument('--result-url', help='从供应商核实的已有图片结果地址；不重新生成')
     args = a.parse_args()
-    root, p, shots = load(args.project)
+    root = Path(args.project).resolve()
     with lock(root):
+        # Read creative inputs only while holding the shared operation lock.
+        root, p, shots = load(root)
         library = read(root / 'assets.json')
         if args.command == 'status':
             for item in library['items']:
                 print(item['id'], item['kind'], item.get('selected') or '未选定')
             return
+        if args.command == 'generate':
+            raise ValueError('图片使用内置 GPT Image；Grok 只生成视频。请执行 plan → imagegen → import --fingerprint。')
         item = next(i for i in library['items'] if i['id'] == args.asset_id)
+        from auto_flow import enabled
+        local_db = root / '.video-flow.sqlite3'
+        parent_db = root.parent / '.video-flow.sqlite3'
+        managed_db = local_db if local_db.is_file() else parent_db if root.name == 'production' and parent_db.is_file() else None
+        if args.command == 'plan':
+            refs = []
+            for aid in item.get('references', []):
+                ref = approved_asset(root, p, aid)
+                refs.append({'asset_id': aid, 'file': str(local(root, ref['file'])), 'sha256': ref['sha256']})
+            print(json.dumps({'image_provider': 'builtin', 'asset_id': item['id'],
+                              'prompt': p.get('style', '') + '\n' + item['prompt'],
+                              'ratio': item.get('ratio', p['ratio']),
+                              'references': refs, 'fingerprint': signature(root, p, item),
+                              'next': '使用内置 imagegen 生成，保存后 import --fingerprint <本计划fingerprint>；实际看图后 approve'},
+                             ensure_ascii=False, indent=2))
+            return
         fp = signature(root, p, item) if args.command in ('generate', 'import', 'approve') else None
-        if args.command in ('generate', 'import'):
-            if args.command == 'generate' and any(c['status'] == 'submission_unknown' for c in item.get('candidates', [])):
-                raise ValueError('上次图片提交结果不明，请先核查，不能自动重试付费请求')
-            c = {'id': 'A' + stamp(), 'fingerprint': fp, 'status': 'planned'}
-            if args.command == 'import':
-                store_image(root, Path(args.value).read_bytes(), c)
-                item.setdefault('candidates', []).append(c)
-            else:
-                config = read(root / 'provider.json')
-                body, url = image_body(root, p, item, config)
-                import os
-                if not os.environ.get(config['api_key_env']):
-                    raise ValueError('缺少环境变量 ' + config['api_key_env'])
-                from budget import quote, reserve
-                reserve(root, p, c['id'], 'image', quote(config, 'image', body))
-                item.setdefault('candidates', []).append(c)
-                c['status'] = 'submission_unknown'
-                save(root / 'assets.json', library)
+        if args.command == 'import':
+            if not args.fingerprint or args.fingerprint != fp:
+                raise ValueError('缺少或过期的生成计划 fingerprint；请重新 plan，按当前设定生成后再导入')
+            if not args.value:
+                raise ValueError('import 需要本地图片路径')
+            c = {'id': 'A' + stamp(), 'fingerprint': fp, 'status': 'planned',
+                 'source': 'import', 'plan_fingerprint': args.fingerprint}
+            if enabled(p) and managed_db:
+                if not args.flow_plan_id:
+                    raise ValueError('受管项目图片导入需要生成前服务计划 ID')
                 try:
-                    response = request(url, config, body)
-                except Exception as error:
-                    from submission import failure
-                    c.update(failure(error))
-                    save(root/'assets.json', library)
-                    raise ValueError(c['reason'])
-                result = response['data'][0]
-                if result.get('b64_json'):
-                    raw = base64.b64decode(result['b64_json'], validate=True)
-                    # Save response bytes before media validation, enabling local recovery.
-                    cache = root / 'assets' / (c['id'] + '.response')
-                    cache.write_bytes(raw)
-                    c.update(status='remote_succeeded', cached=str(cache.relative_to(root)))
-                    save(root / 'assets.json', library)
-                    store_image(root, raw, c)
-                else:
-                    c.update(status='remote_succeeded', url=urlcheck(result['url']))
-                    save(root / 'assets.json', library)
-                    print('图片生成成功，执行 art.py download 下载；不重复生成')
+                    with sqlite3.connect(managed_db.resolve().as_uri() + '?mode=ro', uri=True) as db:
+                        plan_kind='art_plan' if item.get('kind')=='frame' else 'art_ref_plan'
+                        row=db.execute("SELECT payload FROM events WHERE id=? AND kind=? AND state='recorded'",(args.flow_plan_id,plan_kind)).fetchone()
+                    plan=json.loads(row[0]) if row else None
+                    if not isinstance(plan,dict) or plan.get('reuse') or plan.get('engine_asset_id')!=item['id'] or plan.get('plan',{}).get('fingerprint')!=fp:
+                        raise ValueError('首帧生成计划不存在或与当前输入不一致')
+                except (sqlite3.Error,TypeError,KeyError,json.JSONDecodeError) as exc:
+                    raise ValueError('无法核对首帧生成计划') from exc
+                c['flow_plan_id']=args.flow_plan_id
+            raw = Path(args.value).read_bytes()
+            if enabled(p) and managed_db:
+                image_hash = hashlib.sha256(raw).hexdigest()
+                if any(old.get('sha256') == image_hash for old in item.get('candidates', [])):
+                    raise ValueError('相同图片已导入；请检查原候选，旧图复用需记录实际检查证据')
+            store_image(root, raw, c)
+            item.setdefault('candidates', []).append(c)
         else:
             if args.command == 'bind':
+                from auto_flow import enabled
+                local_db = root / '.video-flow.sqlite3'
+                parent_db = root.parent / '.video-flow.sqlite3'
+                if enabled(p) and (local_db.is_file() or (root.name == 'production' and parent_db.is_file())):
+                    raise ValueError('受管项目首帧绑定请使用 video_flow.cli art-bind')
                 if item['kind'] != 'frame':
                     raise ValueError('请绑定镜头首帧 frame，角色/场景参考要先合成为首帧')
                 c = approved_asset(root, p, item['id'])
@@ -170,7 +171,7 @@ def main():
                     raise ValueError('图片已改变，请重新导入检查')
                 c.update(status='approved', review=args.note)
                 item['selected'] = c['id']
-                if item['kind'] == 'character':
+                if item['kind'] == 'character' and not (enabled(p) and managed_db):
                     for char in p.get('characters', []):
                         if char['id'] == item['id']:
                             char['reference'] = c['file']

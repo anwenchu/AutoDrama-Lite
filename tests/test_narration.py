@@ -97,15 +97,6 @@ class NarrationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             art.approved_asset(self.root, self.p, 'F001')
 
-    def test_multi_image_edit_uses_approved_reference_bytes(self):
-        self.approved('C01')
-        self.approved('C02')
-        frame = {'id': 'F001', 'kind': 'frame', 'prompt': 'combine Image 1 and Image 2', 'references': ['C01', 'C02']}
-        body, url = art.image_body(self.root, self.p, frame, grok.DEFAULT)
-        self.assertTrue(url.endswith('/images/edits'))
-        self.assertEqual(len(body['images']), 2)
-        self.assertEqual(body['images'][0]['type'], 'image_url')
-
     def test_corrupted_voice_file_is_rejected(self):
         self.s['narration'] = 'test'
         path = self.root / 'audio/test.mp3'

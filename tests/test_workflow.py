@@ -20,9 +20,10 @@ class WorkflowTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / 'project'
-        check.init(self.root)
+        check.init(self.root, creative_policy=None)
         (self.root / 'script.md').write_text('# 夜归\nB001 灯亮了。\n', encoding='utf-8')
         self.p = read(self.root / 'project.json')
+        self.p.update(audio_mode='narration',story_mode='narrated')
         self.p['target_seconds'] = 2
         self.p['budget'] = {'authorized': True, 'limit_usd': '10'}
         save(self.root / 'project.json', self.p)
@@ -40,6 +41,14 @@ class WorkflowTest(unittest.TestCase):
                        'success_values': ['done'], 'failure_values': ['failed'], 'cost_upper_bound_usd': '.10'}
         save(self.root / 'provider.json', self.config)
         self.review()
+        import workflow
+        workflow.configure(self.root,self.p,self.data,{
+            'brief':{'format':'offline technical fixture','audience':'test','promise':'light comes on',
+                     'dramatic_engine':'darkness to light','review_route':'synthetic offline fixture',
+                     'must_have':['light'],'forbidden':['real network']},
+            'pilot_shots':['S001'],'pilot_reason':'single-shot fixture','batches':[],'handoffs':[]})
+        workflow.authorize(self.root,self.p,self.data,['S001'],'.10','offline explicit first-request fixture')
+        self.review()  # Bind stage reviews to the configured fixture production plan.
 
     def tearDown(self):
         self.temp.cleanup()
@@ -48,8 +57,25 @@ class WorkflowTest(unittest.TestCase):
         from review import record
         for stage in ('script','art','director','preflight'):
             record(self.root,self.p,self.data,stage,'pass','离线测试夹具，已核对对应结构与引用',[])
+        import workflow
+        w=workflow.state(self.root)
+        if w.get('plan') and not read(self.root/'tasks.json')['takes']:
+            workflow.configure(self.root,self.p,self.data,w['plan'])
+            workflow.authorize(self.root,self.p,self.data,['S001'],'.10','updated synthetic offline fixture scope')
 
     def cli(self, *args):
+        if args[0]=='approve':
+            import workflow
+            root,p,data=__import__('common').load(self.root)
+            sid=args[1];tasks=read(root/'tasks.json')['takes']
+            tid=args[args.index('--take')+1] if '--take' in args else next(t['id'] for t in reversed(tasks) if t['shot_id']==sid)
+            t=next(t for t in tasks if t['id']==tid)
+            w=workflow.state(root)
+            # The test uses synthetic bytes, not an assertion of real media quality.
+            report={'kind':'take','verdict':'pass','reviewer':'codex','take':tid,'media':t['file'],
+                    'note':'synthetic offline fixture only','checks':{k:{'status':'pass','evidence':'synthetic offline test evidence'} for k in workflow.required_checks(p,w,'take')}}
+            try:workflow.inspect(root,p,data,report)
+            except ValueError:pass  # Existing stale-input tests exercise video.approve itself.
         with patch.object(sys, 'argv', ['video.py', args[0], str(self.root), *args[1:]]), contextlib.redirect_stdout(io.StringIO()):
             video.main()
 

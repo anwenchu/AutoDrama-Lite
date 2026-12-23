@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import math
 from common import load, save, local, file_hash, digest, lock, stamp, audio_duration
+from timing import sync_timeline, voice_segments, mapped_words, shot_duration
 
 
 def speech_key(p, s):
@@ -19,9 +20,21 @@ def checked_speech(root, p, s, require_fit=True):
         if file_hash(local(root, meta[key])) != meta[key + '_sha256']:
             raise ValueError('配音或时间戳文件已改变')
     lead = float(p.get('tts', {}).get('lead_seconds', .2))
-    if lead < 0 or not meta['duration'] > 0 or (require_fit and lead + meta['duration'] > s['seconds'] + .02):
+    if lead < 0 or not meta['duration'] > 0 or (require_fit and not s.get('voice_schedule') and lead + meta['duration'] > s['seconds'] + .02):
         raise ValueError('配音长于镜段，请先重新规划时长')
+    if require_fit:
+        voice_segments(p, s, read_words(root, meta), meta['duration'])
     return meta
+
+
+def read_words(root, meta):
+    from common import read
+    return read(local(root, meta['words_file']))
+
+
+def rendered_words(root, p, s, duration=None):
+    meta = checked_speech(root, p, s, require_fit=False)
+    return mapped_words(voice_segments(p, s, read_words(root, meta), meta['duration'], duration))
 
 
 async def synthesize(text, voice, rate, path):
@@ -41,6 +54,8 @@ async def synthesize(text, voice, rate, path):
 
 
 def generate(root, p, data, only=None):
+    if p.get('audio_mode') != 'narration' or p.get('story_mode') == 'dialogue':
+        raise ValueError('当前不是旁白项目；角色对白须走原生有声视频或已配置的对白/口型路线，禁止调用旁白TTS')
     changed = []
     tts = p.get('tts', {})
     lead, tail = float(tts.get('lead_seconds', .2)), float(tts.get('tail_seconds', .3))
@@ -51,15 +66,20 @@ def generate(root, p, data, only=None):
             continue
         try:
             cached = checked_speech(root, p, s, require_fit=False)
+        except (ValueError, OSError, KeyError):
+            cached = None
+        if cached:
             planned = max(5, math.ceil(lead + cached['duration'] + tail))
-            if planned > p['max_shot_seconds']:
+            if planned > p['max_shot_seconds'] and not s.get('voice_schedule'):
                 raise OverflowError(s['id'] + ' 已缓存旁白超过上限，请拆镜，不重新配音')
-            s['seconds'] = max(s.get('seconds', 0), planned)
+            if s.get('voice_schedule'):
+                voice_segments(p, s, read_words(root, cached), cached['duration'])
+            else:
+                s['seconds'] = max(s.get('seconds', 0), planned)
+            sync_timeline(data)
             save(root / 'shots.json', data)
             print(s['id'], '配音缓存有效')
             continue
-        except (ValueError, OSError, KeyError):
-            pass
         path = root / 'audio' / (s['id'] + '-' + stamp() + '.mp3')
         temp = path.with_suffix('.part')
         try:
@@ -78,10 +98,13 @@ def generate(root, p, data, only=None):
                        'words_file_sha256': file_hash(words_file), 'duration': duration}
         planned = max(5, math.ceil(lead + duration + tail))
         # Always preserve successful speech even when a sentence must be split.
-        if planned <= p['max_shot_seconds']:
+        if planned <= p['max_shot_seconds'] and not s.get('voice_schedule'):
             s['seconds'] = max(s.get('seconds', 0), planned)
+        sync_timeline(data)
         save(root / 'shots.json', data)
-        if planned > p['max_shot_seconds']:
+        if s.get('voice_schedule'):
+            voice_segments(p, s, words, duration)
+        if planned > p['max_shot_seconds'] and not s.get('voice_schedule'):
             raise ValueError(s['id'] + ' 旁白超过单镜时长，配音已保留，请拆镜后继续')
         changed.append(s['id'])
         print(s['id'], f'音频 {duration:.2f}s，镜段 {planned}s')

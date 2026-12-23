@@ -20,4 +20,10 @@
 - [EdgeTTS](https://github.com/rany2/edge-tts)：在线配音与 WordBoundary 时间戳；不用 Whisper 重复识别已知 TTS 台词。
 - [pysubs2](https://pysubs2.readthedocs.io/en/latest/)：制作 SRT/ASS 与样式，实际烧录由 FFmpeg/libass 执行。
 
-模型和服务能力会变化；默认视频采用官方文档推荐用于简单镜头的 grok-imagine-video-1.5-lite，图片采用 grok-imagine-image-2.0。未固化服务价格或声称绝对低成本，成本须结合当时价格及可用素材比例判断。
+模型和服务能力会变化；默认视频采用官方文档推荐用于简单镜头的 grok-imagine-video-1.5-lite，角色、场景和首帧改用会话内置 GPT Image；Grok 图片接口文档仅保留为历史接口资料（仅用于理解和恢复旧任务，不支持提交新图片）。未固化服务价格或声称绝对低成本，成本须结合当时价格及可用素材比例判断。
+
+## 2026-11-03 创作质量补充
+
+本次读取了[Drama Skills编剧原始规则](https://github.com/zenstory-ai/drama-skills/blob/main/skills/short-drama-write/SKILL.md)：借鉴场景状态变化、对白行动意图、能演不解释、声音参与叙事的方向；独立设计creative.json、按版本证据门槛与提示词编译，不复制其源文件。也读取了[ai-film-director编剧提示词](https://github.com/BitraAI/ai-film-director/blob/main/.opencode/agents/screenplay-agent.md)，其字段式交接提醒我们：action/dialogue/visual_intent/audio_intent齐全不等于剧作合格，因此不以字段完整宣称电影质量。该项目不作为“热门”或成片质量证据。
+
+以上为当日在线阅读，未固定commit，不是许可审计或生产效果背书。新增enterprise-v1仅为可执行创作门槛；没有真实项目样本就不宣称极高成片率。后续上游模板要先核实固定版本与许可，再进行有样本的对照评估。

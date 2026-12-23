@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 import test_workflow as fixtures
 from common import read,save
 import review
@@ -47,8 +48,18 @@ class ProgressReview(unittest.TestCase):
     def test_post_review_stales_on_edit_but_not_budget_note(self):
         out=self.root/'outputs/final-100.mp4';out.write_bytes(b'export-fixture')
         save(out.with_suffix('.json'),{'preview':False,'inputs_fingerprint':review.post_inputs(self.root,self.p,self.data)})
-        review.record(self.root,self.p,self.data,'post','pass','离线测试导出文件已核对',[])
-        self.p['budget_note']='修改预算说明不影响媒体内容'
-        self.assertEqual(review.stage_status(self.root,self.p,self.data,'post'),'pass')
-        self.s['edit']['in']=.2
+        with patch('workflow.require_final_review'):
+            review.record(self.root,self.p,self.data,'post','pass','离线测试导出文件已核对',[])
+            self.p['budget_note']='修改预算说明不影响媒体内容'
+            self.assertEqual(review.stage_status(self.root,self.p,self.data,'post'),'pass')
+            self.s['edit']['in']=.2
+            self.assertEqual(review.stage_status(self.root,self.p,self.data,'post'),'stale')
+        # An unmatched post record can no longer claim delivery outside this isolated fingerprint check.
+        self.s['edit']['in']=0
         self.assertEqual(review.stage_status(self.root,self.p,self.data,'post'),'stale')
+
+    def test_failed_director_is_repaired_before_producing_missing_frames(self):
+        review.record(self.root,self.p,self.data,'director','fail','关键产品画面缺失',[{'severity':'major','status':'open'}])
+        self.s.pop('first_frame',None)
+        state=status.progress(self.root,self.p,self.data)
+        self.assertIn('修复未通过的分镜',state['next_action'])

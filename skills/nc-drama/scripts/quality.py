@@ -1,0 +1,471 @@
+"""Creative contracts and evidence gates. Offline; never claims to judge a film automatically."""
+import argparse
+import json
+import re
+import film_story
+from common import read, save, load, file_hash, digest, local, lock, stamp
+from rehearsal import modern, rehearse, cuts
+from audience import validate_audience
+
+POLICY = 'enterprise-v1'
+CRITERIA = {
+    'script': ('hook', 'causal_escalation', 'character_agency', 'dialogue_subtext',
+               'emotional_payoff', 'audience_clarity', 'performability', 'story_engagement', 'dialogue_orality'),
+    'director': ('performance_translation', 'sound_dramaturgy', 'prompt_fidelity',
+                 'capability_fit', 'continuity', 'timing', 'scene_blocking', 'camera_cut_reason', 'reaction_and_pacing', 'visual_hierarchy'),
+}
+STORY_FIELDS = ('audience', 'language', 'viewing_promise', 'premise', 'opening_hook',
+                'escalation', 'climax', 'payoff', 'emotional_arc')
+CHARACTER_FIELDS = ('want', 'fear', 'contradiction', 'relationship', 'speech_pattern', 'voice')
+BEAT_FIELDS = ('scene', 'objective', 'opposition', 'action', 'turn', 'consequence')
+ACTING_FIELDS = ('intent', 'subtext', 'emotion_from', 'emotion_to', 'trigger', 'behavior')
+SOUND_FIELDS = ('ambience', 'foreground', 'music', 'silence', 'bridge')
+MARKER = '[PERFORMANCE_AND_SOUND_CONTRACT_V1]'
+
+
+class DirectionError(ValueError):
+    """Rejected director instructions. Nothing has been recorded yet."""
+
+
+def enabled(p):
+    film_story.enabled(p)
+    if type(p.get('creative_version',1)) is not int or p.get('creative_version',1) not in (1,2):
+        raise ValueError('未知 creative_version')
+    value = p.get('creative_policy')
+    if value not in (None, POLICY) or (modern(p) and value != POLICY):
+        raise ValueError('未知 creative_policy，不能降级绕过创作门槛')
+    return value == POLICY
+
+
+def require_text(obj, fields, label):
+    if not isinstance(obj, dict):
+        raise ValueError(label + ' 必须为对象')
+    for key in fields:
+        if not isinstance(obj.get(key), str) or not obj[key].strip():
+            raise ValueError(label + '.' + key + ' 缺少具体创作决定')
+
+
+def beat_ids(root):
+    return list(dict.fromkeys(re.findall(r'\bB\d{3,}\b', (root/'script.md').read_text(encoding='utf-8'))))
+
+
+def contract(root, p):
+    if not (root/'creative.json').is_file():
+        raise ValueError('缺少 creative.json：先完成剧情、人物与因果节拍方案')
+    c = read(root/'creative.json')
+    if c.get('version') != 1 or c.get('script_sha256') != file_hash(root/'script.md'):
+        raise ValueError('creative.json 未绑定当前剧本，需重新核对因果与表演')
+    require_text(c.get('story'), STORY_FIELDS, 'story')
+    chars = c.get('characters')
+    if not isinstance(chars, list) or any(not isinstance(x, dict) for x in chars):
+        raise ValueError('creative.characters 必须为人物对象列表')
+    ids = [x.get('id') for x in chars]
+    expected = [x['id'] for x in p.get('characters', [])]
+    if ids != expected or len(set(ids)) != len(ids):
+        raise ValueError('创作人物须按 project.characters 完整对应，不得遗漏配角动机')
+    for x in chars:
+        require_text(x, CHARACTER_FIELDS, 'character ' + x['id'])
+    beats = c.get('beats')
+    if not isinstance(beats, list) or any(not isinstance(x, dict) for x in beats):
+        raise ValueError('creative.beats 必须为节拍对象列表')
+    actual = beat_ids(root)
+    if not actual or [x.get('id') for x in beats] != actual:
+        raise ValueError('创作节拍须按剧本顺序完整覆盖，不得只写故事梗概')
+    if film_story.enabled(p):
+        film_story.validate_story(c['story'], actual)
+    for b in beats:
+        require_text(b, BEAT_FIELDS, b['id'])
+    return c
+
+
+def prompt_block(p, s):
+    """Reconstruct old local suffixes for validation. New prompts store only the body."""
+    cast = {c['id']: c for c in p.get('characters', [])}
+    payload = {'performance': s.get('performance', []), 'dialogue': s.get('dialogue', []),
+               'sound': s.get('sound'), 'execution': s.get('execution'), 'cinema': s.get('cinema'),
+               'voices': {cid: cast[cid].get('voice', '') for cid in s.get('characters', [])}}
+    return MARKER + '\n' + json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
+
+
+def prompt_diagnostics(p, s, *, timeline=None):
+    """Return narrow, explainable risks; findings are not media or quality proof."""
+    findings = []
+    body = s['prompt'].split(MARKER, 1)[0] if isinstance(s.get('prompt'),str) else ''
+    cast = {c.get('id'): c.get('name', '') for c in p.get('characters', [])}
+    for d in s.get('dialogue', []):
+        if d.get('delivery', 'on_screen') != 'on_screen' or not d.get('text'):
+            continue
+        speaker = d.get('speaker', '')
+        # Never interpret words inside the dialogue itself as directions.
+        directions = body
+        for line in s.get('dialogue', []):
+            if line.get('text'):
+                directions = directions.replace(line['text'], '')
+        names = [n for n in (speaker, cast.get(speaker, '')) if n]
+        explicit = re.compile(r'(?:全程|始终|一直)(?:保持)?(?:闭嘴|闭口|不说话|不发声)')
+        for name in names:
+            for match in re.finditer(re.escape(name) + r'[：:，, ]{0,3}' + explicit.pattern, directions):
+                prefix = directions[max(0, match.start()-6):match.start()]
+                if any(prefix.endswith(x) for x in ('不要求','不要让','避免','禁止','不能让','无需')):
+                    continue
+                findings.append({'code':'speaker_silent_all_shot','severity':'blocker',
+                    'shot':s.get('id'), 'speaker':speaker, 'evidence':name+' 全程闭嘴与画内对白冲突'})
+                break
+            if findings and findings[-1].get('code') == 'speaker_silent_all_shot' and findings[-1].get('speaker') == speaker:
+                break
+        notes = d.get('delivery_notes', '')
+        if isinstance(notes, str) and re.search(r'嘴闭听完|闭嘴听完|闭口听完', notes):
+            findings.append({'code':'speaker_mouth_timing_ambiguous','severity':'warning',
+                'shot':s.get('id'), 'speaker':speaker,
+                'evidence':'说话人的表演说明含“闭嘴听完”；需明确是听别人说话的时段还是全句闭嘴'})
+        duration = s.get('seconds')
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration < 2:
+            findings.append({'code':'brief_dialogue_shot','severity':'warning',
+                'shot':s.get('id'), 'speaker':speaker,
+                'evidence':'对白镜头短于2秒；需按实际台词、表演与切点复核，短镜并非自动失败'})
+    if modern(p):
+        issues,beats = rehearse(p, s, body)
+        findings.extend(issues)
+        if film_story.enabled(p):
+            findings.extend(dict(shot=s.get('id'), code=code, severity='blocker', evidence=issue)
+                            for code, issue in film_story.screen_issues(s, body))
+        if timeline is not None:
+            timeline.extend(beats)
+    return findings
+
+
+def generation_prompt(p, s):
+    return _validated_text(p,s,prompt_diagnostics(p,s))
+
+
+def _validated_text(p,s,checks):
+    """Return only the authored model prompt; the audit contract stays local.
+
+    Validate the suffix before stripping it so corrupted or stale metadata cannot
+    silently change the request. Legacy prompts without a suffix remain intact.
+    """
+    prompt = s.get('prompt', '')
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError('视频提示词为空')
+    if MARKER in prompt:
+        if prompt.count(MARKER) != 1 or not prompt.endswith(prompt_block(p, s)):
+            raise ValueError('表演/声音契约已损坏或过期，不能提交视频请求')
+        body = prompt.split(MARKER, 1)[0].rstrip()
+    else:
+        body = prompt.rstrip()
+    if not body:
+        raise ValueError('缺少实际视频提示词正文')
+    for dialogue in s.get('dialogue', []):
+        if dialogue.get('text') and dialogue['text'] not in body:
+            raise ValueError('实际视频提示词正文遗漏原台词，审查契约不能替代')
+    blockers = [f for f in checks if f['severity'] == 'blocker']
+    if blockers:
+        raise ValueError(str(s.get('id',''))+' '+blockers[0]['evidence'])
+    return body
+
+
+def _plan(root):
+    if root is None or not (root/'workflow.json').is_file():
+        return None
+    return read(root/'workflow.json').get('plan')
+
+
+def _screen_plan(root, p, data, *, complete=False):
+    creative = contract(root, p)
+    story = creative['story']
+    shots = film_story.review_shots(p, data['shots'])
+    if complete:
+        refs = list(dict.fromkeys(b for shot in shots for b in shot.get('beat_refs', [])))
+        if refs != [beat['id'] for beat in creative['beats']]:
+            raise ValueError('全片导演审查须按顺序覆盖全剧本节拍')
+    board = read(root/'shots.json').get('shots') if not complete and (root/'shots.json').exists() else None
+    reveals = film_story.validate_arc(p, story, shots, board=film_story.review_shots(p, board or []), complete=complete)
+    return dict(viewing_promise=story['viewing_promise'], expectation=story['expectation'],
+                effect=story['effect'], arc=story['arc'], reveals=reveals)
+
+
+def validate_edges(root,p,data, *, complete=False):
+    if modern(p) and root is not None:
+        if film_story.enabled(p):
+            _screen_plan(root,p,data,complete=complete)
+        findings,_ = cuts(data,_plan(root),check_body=True)
+        if findings:
+            raise ValueError(findings[0]['evidence'])
+
+
+def audit_prompts(root, p, data):
+    from grok import compose_prompt, validate_duration
+    config = read(root/'provider.json') if (root/'provider.json').is_file() else {}
+    findings, shots = [], []
+    for shot in data['shots']:
+        timeline = []
+        checks = prompt_diagnostics(p,shot,timeline=timeline)
+        findings.extend(checks)
+        text = None
+        try:
+            if modern(p) and config.get('kind')=='grok':
+                validate_duration(shot.get('seconds'))
+            text = _validated_text(p,shot,checks)
+            if config.get('kind')=='grok':
+                dict_style = p.get('style')
+                if dict_style and shot.get('first_frame') and not modern(p):
+                    findings.append(dict(shot=shot['id'],code='global_style',severity='warning',
+                        evidence='旧版在每镜前拼入同一项目风格，核对其中是否泄露了后镜的动作、状态或声音'))
+                text = compose_prompt(p,shot,text)
+        except ValueError as exc:
+            if not any(x['severity']=='blocker' for x in checks):
+                findings.append(dict(shot=shot['id'],code='prompt',severity='blocker',evidence=str(exc)))
+        shots.append(dict(id=shot['id'], seconds=shot.get('seconds'), prompt=text, timeline=timeline))
+    problems, edges = cuts(data,_plan(root),check_body=modern(p))
+    if modern(p):
+        findings.extend(problems)
+    extra = {}
+    if film_story.enabled(p):
+        try:
+            extra['screen_plan'] = _screen_plan(root,p,data)
+            reveals = extra['screen_plan']['reveals']
+            if (len(reveals) == len(film_story.ROLES)
+                    and all(r['track'] == 'hold' and r['shot'] == reveals[0]['shot'] for r in reveals)):
+                findings.append(dict(shot=reveals[0]['shot'], code='static_arc', severity='warning',
+                    evidence='开场、转折、回报都指向同镜保持画面。观众从哪一刻获得新信息？核实声音、人物选择或画面细节，静景本身可以成立。'))
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            findings.append(dict(shot=None, code='story_arc', severity='blocker', evidence=str(exc)))
+    return dict(findings=findings, shots=shots, cuts=edges, **extra,
+                note='以下为当前请求文本和计划时间。空白请求需先解决阻断。核对动作、说听与两侧接点，实片仍须连看和听辨。')
+
+
+def validate_direction(p, data, *, root=None, complete=False):
+    from grok import validate_duration
+    grok = (modern(p) and root is not None and (root/'provider.json').is_file()
+            and read(root/'provider.json').get('kind')=='grok')
+    for c in p.get('characters', []):
+        require_text(c, ('voice',), 'project character ' + c['id'])
+    for s in data.get('shots', []):
+        sid = s['id']
+        if grok:
+            try:
+                validate_duration(s.get('seconds'))
+            except ValueError as exc:
+                raise ValueError(sid + ' ' + str(exc)) from exc
+        acting = s.get('performance')
+        if not isinstance(acting, list) or any(not isinstance(x, dict) for x in acting):
+            raise ValueError(sid + ' 缺少人物表演方案 performance')
+        ids = [a.get('character') for a in acting]
+        if len(set(ids)) != len(ids) or set(ids) != set(s.get('characters', [])):
+            raise ValueError(sid + ' 说话者与听者都须有表演方案；无人物镜写空列表')
+        for a in acting:
+            require_text(a, ACTING_FIELDS, sid + ' performance')
+        require_text(s.get('cinema'), ('scene', 'dramatic_change', 'staging', 'camera_motivation', 'cut_motivation', 'reaction_time', 'screen_treatment'), sid + ' cinema')
+        if s.get('dialogue') and isinstance(s.get('seconds'), (int,float)) and not isinstance(s.get('seconds'),bool) and s['seconds'] < 2:
+            require_text(s['cinema'], ('short_shot_reason',), sid + ' cinema')
+        require_text(s.get('sound'), SOUND_FIELDS, sid + ' sound')
+        require_text(s.get('execution'), ('strategy', 'fallback', 'capability_evidence'), sid + ' execution')
+        if s['execution'].get('risk') not in ('low', 'medium', 'high'):
+            raise ValueError(sid + ' execution.risk 需为 low/medium/high')
+        if s['execution']['risk'] == 'high':
+            raise ValueError(sid + ' 为高风险未拆解镜头：先拆镜或落实可执行合成，不准带风险批量抽卡')
+        for d in s.get('dialogue', []):
+            require_text(d, ('addressee', 'intent', 'delivery_notes', 'listener_reaction'), sid + ' dialogue')
+        generation_prompt(p, s)  # Validate the exact body sent before director assessment.
+    validate_edges(root,p,data,complete=complete)
+
+
+
+def validate(root, p, data, stage, *, complete=False):
+    if stage != 'director' or not film_story.enabled(p):
+        contract(root, p)
+    if stage == 'director':
+        try:
+            validate_direction(p, data, root=root, complete=complete)
+        except ValueError as exc:
+            raise DirectionError(str(exc)) from exc
+
+
+def binding(root, p, data, stage):
+    from review import stage_fingerprint
+    payload = {'policy': POLICY, 'stage': stage, 'input': stage_fingerprint(root, p, data, stage),
+               'provider': read(root/'provider.json') if stage == 'director' else None}
+    if modern(p):
+        payload['creative_version'] = 2
+    return digest(payload)
+
+
+def assessment_status(root, p, data, stage):
+    if not enabled(p):
+        return 'legacy'
+    try:
+        validate(root, p, data, stage, complete=True)
+        reports = read(root/'creative-reviews.json').get('history', []) if (root/'creative-reviews.json').exists() else []
+        latest = next((r for r in reversed(reports) if r['stage'] == stage), None)
+        if not latest:
+            return 'pending'
+        if latest['binding'] != binding(root, p, data, stage):
+            return 'stale'
+        if latest['verdict'] == 'pass':
+            validate_audience(root,p,latest)
+            valid_refs = set(beat_ids(root)) if stage == 'script' else {s['id'] for s in data['shots']}
+            seen = set()
+            for key in CRITERIA[stage]:
+                item = latest.get('checks', {}).get(key, {})
+                evidence = item.get('evidence', [])
+                if item.get('status') != 'pass' or not isinstance(evidence, list) or not evidence:
+                    return 'stale'
+                for entry in evidence:
+                    require_text(entry, ('ref', 'observation'), key)
+                    if entry['ref'] not in valid_refs:
+                        return 'stale'
+                    seen.add(entry['ref'])
+            if valid_refs - seen:
+                return 'stale'
+        return latest['verdict']
+    except (ValueError, KeyError, TypeError, OSError):
+        return 'stale'
+
+
+def require_assessment(root, p, data, stage):
+    if enabled(p) and assessment_status(root, p, data, stage) != 'pass':
+        raise ValueError(stage + ' 创作审查未通过或已过期：先 quality.py assess，空findings/通用note不能替代')
+
+
+def assess(root, p, data, report):
+    if not enabled(p):
+        raise ValueError('先 quality.py enable 显式迁移，旧审查不冒充企业创作门槛')
+    stage = report.get('stage')
+    if stage not in CRITERIA or report.get('verdict') not in ('pass', 'fail'):
+        raise ValueError('创作审查需 script/director 和 pass/fail')
+    if report['verdict'] == 'pass':
+        validate(root, p, data, stage, complete=True)
+        validate_audience(root,p,report)
+    current = binding(root, p, data, stage)
+    if report.get('binding') != current:
+        raise ValueError('审查输入版本不符；用 quality.py binding 获取当前版本，不能给旧稿补pass')
+    if report.get('reviewer') not in ('codex', 'user'):
+        raise ValueError('记录真实reviewer，不虚构独立专家')
+    require_text(report, ('summary',), 'assessment')
+    if not isinstance(report.get('checks', {}), dict) or not isinstance(report.get('findings', []), list) or any(not isinstance(f, dict) for f in report.get('findings', [])):
+        raise ValueError('checks需为对象，findings需为问题对象列表')
+    if report['verdict'] == 'pass':
+        refs = set(beat_ids(root)) if stage == 'script' else {s['id'] for s in data['shots']}
+        seen = set()
+        for key in CRITERIA[stage]:
+            item = report.get('checks', {}).get(key, {})
+            evidence = item.get('evidence', [])
+            if item.get('status') != 'pass' or not isinstance(evidence, list) or not evidence:
+                raise ValueError('未完成创作检查 ' + key)
+            for e in evidence:
+                require_text(e, ('ref', 'observation'), key)
+                if e['ref'] not in refs:
+                    raise ValueError(key + ' 引用了不存在的节拍/镜号')
+                seen.add(e['ref'])
+        if refs - seen:
+            raise ValueError('创作审查未覆盖全部节拍/镜头：' + ', '.join(sorted(refs-seen)))
+        if any(f.get('severity') in ('major', 'blocker') and f.get('status', 'open') != 'resolved'
+               for f in report.get('findings', [])):
+            raise ValueError('存在未解决重大创作问题')
+    store = read(root/'creative-reviews.json') if (root/'creative-reviews.json').exists() else {'history': []}
+    entry = dict(report, at=stamp())
+    store['history'].append(entry)
+    save(root/'creative-reviews.json', store)
+    return entry
+
+
+def enable(root, p):
+    # No fabrication of a dossier or review; previous input-bound passes become stale.
+    enabled(p)
+    p['creative_policy'] = POLICY
+    p['review_policy'] = 'staged'
+    save(root/'project.json', p)
+
+
+def compile_prompts(root, p, data):
+    if not enabled(p):
+        raise ValueError('先启用 enterprise-v1')
+    contract(root, p)
+    import copy
+    updated = copy.deepcopy(data)
+    for s in updated['shots']:
+        # An explicit compile may migrate a *validated* legacy suffix. Normal
+        # reads and submissions never rewrite a project or its old fingerprints.
+        s['prompt'] = generation_prompt(p, s)
+    validate_direction(p, updated, root=root)
+    save(root/'shots.json', updated)
+
+
+
+def metrics(root, p, data):
+    """Current-input cohort only. Pending/uninspected requests stay in the denominator."""
+    from common import inputs
+    from workflow import require_take_review
+    tasks = read(root/'tasks.json')['takes']
+    attempted = first_pass = reviewed_first = approved_shots = total = unknown = 0
+    for shot in data['shots']:
+        cohort = [t for t in tasks if t.get('shot_id') == shot['id'] and t.get('fingerprint') == inputs(root,p,shot)]
+        if not cohort:
+            continue
+        attempted += 1
+        total += len(cohort)
+        unknown += sum(t.get('status') in ('submitting','submission_unknown') for t in cohort)
+        good = []
+        for t in cohort:
+            try:
+                require_take_review(root,p,shot,t)
+                good.append(t['id'])
+            except (ValueError, KeyError, TypeError, OSError, StopIteration):
+                pass
+        first = cohort[0]
+        # An actual fail receipt also counts toward review coverage.
+        from workflow import state, take_binding
+        try:
+            b = take_binding(root,p,shot,first)
+            w = state(root)
+            receipt = next((r for r in reversed(w.get('reviews',[])) if r.get('kind')=='take' and r.get('take')==first['id']),None)
+            if receipt and receipt.get('binding')==b and receipt.get('revision')==w.get('revision'):
+                reviewed_first += 1
+        except (ValueError, KeyError, OSError):
+            pass
+        first_pass += first['id'] in good
+        approved_shots += bool(good)
+    return {'cohort':'current generation input per shot; first persisted request including failures/unknowns',
+            'shots_total':len(data['shots']), 'attempted_shots':attempted, 'requests':total,
+            'unknown_requests':unknown, 'first_requests_reviewed':reviewed_first,
+            'first_requests_passed':first_pass, 'shots_with_passing_take':approved_shots,
+            'first_request_pass_rate':first_pass/attempted if attempted else None,
+            'first_request_review_coverage':reviewed_first/attempted if attempted else None,
+            'limitation':'未审查仍留在分母；版本变更会改变队列。逐镜通过不代表整片通过；不能据此宣称跨项目成片率。'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=('enable', 'validate', 'compile', 'binding', 'assess', 'metrics', 'audit-prompts'))
+    parser.add_argument('project')
+    parser.add_argument('--stage', choices=CRITERIA, default='script')
+    parser.add_argument('--file', help='项目内创作审查JSON路径')
+    args = parser.parse_args()
+    root, p, data = load(args.project)
+    if args.command == 'audit-prompts':
+        print(json.dumps(audit_prompts(root,p,data),ensure_ascii=False,indent=2))
+    elif args.command == 'metrics':
+        print(json.dumps(metrics(root,p,data),ensure_ascii=False,indent=2))
+    elif args.command == 'binding':
+        print(binding(root, p, data, args.stage))
+    elif args.command == 'validate':
+        validate(root, p, data, args.stage)
+        print('创作交接结构通过；不代表戏剧质量或视听质量通过')
+    else:
+        with lock(root):
+            if args.command == 'enable':
+                enable(root, p)
+            elif args.command == 'compile':
+                compile_prompts(root, p, data)
+            else:
+                if not args.file:
+                    raise ValueError('assess 需要 --file')
+                assess(root, p, data, read(local(root, args.file)))
+        print(args.command + ' 已完成；不调用生成API')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        raise SystemExit(str(error))

@@ -1,0 +1,166 @@
+"""Source-only tests. Never launch a video generation or encoding job."""
+import copy
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'skills/nc-drama/scripts'))
+import source_cut as cut
+import edit
+from common import file_hash, inputs, save
+
+
+class CutPlanTest(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name)
+        self.p={'fps':24,'audio_mode':'native','ratio':'9:16','auto_flow':{'authorized':True,'version':1}}
+        self.data={'shots':[{'id':'A','seconds':3,'dialogue':[{'at':.4,'until':2.0}]},
+                            {'id':'B','seconds':2,'dialogue':[]}]}
+        self.tasks=[]
+        self.dec={'version':1,'clips':[]}
+        for i,shot in enumerate(self.data['shots']):
+            f=self.root/('take'+str(i))
+            f.write_bytes(('opaque bytes '+str(i)).encode())
+            t={'id':'T'+str(i),'shot_id':shot['id'],'status':'downloaded','file':f.name,
+               'sha256':file_hash(f),'fingerprint':inputs(self.root,self.p,shot)}
+            self.tasks.append(t)
+            self.dec['clips'].append({'shot':shot['id'],'take':t['id'],'source_sha256':t['sha256'],
+                       'in':.25,'out':2.5 if i==0 else 1.75,'reason':'关门后留出听者的反应',
+                       'keep':[{'start':.35,'end':1.5,'action':'门合上直到听者抬眼'}]})
+        self.meta={'streams':[{'codec_type':'video','duration':'3.0'},
+                              {'codec_type':'audio','duration':'3.04'}]}
+        p=patch.object(cut,'media_info',return_value=self.meta)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def strict(self):
+        return cut.plan(self.root,self.p,self.data,self.tasks,self.dec)
+
+    def rebind(self):
+        for item, shot in zip(self.tasks,self.data['shots']):
+            item['fingerprint'] = inputs(self.root,self.p,shot)
+
+    def test_rehearsal_protects_unlisted_late_and_early_motion(self):
+        self.p['creative_version']=2
+        self.meta['streams'][0]['duration']='4.0'
+        self.data['shots'][0].update(seconds=4,execution={'cues':[
+            dict(at=.5,until=.9,cue='关门'),dict(at=3.2,until=4,cue='露出钥匙')]})
+        self.data['shots'][1]['execution']={'cues':[]}
+        self.rebind()
+        first=self.dec['clips'][0]
+        first['out']=3
+        with self.assertRaisesRegex(ValueError,'第 2 个排演动作'):self.strict()
+        first['out']=4
+        self.assertEqual(self.strict()['clips'][0]['out'],4)
+        first['in']=.75
+        first['keep']=[dict(start=3.2,end=4,action='露出钥匙')]
+        self.data['shots'][0]['dialogue']=[]
+        self.rebind()
+        with self.assertRaisesRegex(ValueError,'第 1 个排演动作'):self.strict()
+
+    def test_trial_length_and_missing_hearing_are_not_review_verdicts(self):
+        self.p['target_seconds']=4.5
+        precise=self.strict()
+        rough=cut.plan(self.root,self.p,self.data,self.tasks)
+        self.assertEqual(precise['target_seconds'],4.5)
+        self.assertEqual(precise['target_delta_frames'],-18)
+        self.assertEqual(rough['target_delta_frames'],12)
+        for report in (precise,rough):
+            self.assertIn('实听窗口',''.join(report['clips'][0]['issues']))
+        self.dec['clips'][0]['lines']=[dict(start=.45,end=2.12)]
+        self.assertFalse(self.strict()['clips'][0]['issues'])
+
+    def test_external_mix_and_narration_cannot_ripple_or_shift(self):
+        for mode in ('external','narration'):
+            self.p['audio_mode']=mode
+            self.rebind()
+            with self.assertRaisesRegex(ValueError,'对齐'):self.strict()
+            for row,shot in zip(self.dec['clips'],self.data['shots']):
+                row.update({'in':0,'out':shot['seconds']})
+            self.assertEqual(self.strict()['timeline_duration'],5)
+            self.dec['clips'][1].update({'in':.25,'out':2.25})
+
+    def test_seq_positions_trim_and_binding_do_not_change_inputs(self):
+        old=copy.deepcopy(self.data)
+        self.tasks.append(dict(self.tasks[0],id='newer'))
+        r=self.strict()
+        self.assertEqual([x['take'] for x in r['clips']],['T0','T1'])
+        self.assertEqual([x['frame_count'] for x in r['clips']],[54,36])
+        self.assertEqual(r['cuts'],[dict(from_shot='A',to_shot='B',time=2.25,source_in=.25,source_out=2.5)])
+        self.assertEqual(r['cut_mode'],'source_decisions')
+        self.assertEqual(r['qc'],'pending')
+        self.assertEqual(r['cut_decisions_sha256'],cut.signature(self.dec))
+        self.assertEqual(old,self.data)
+        self.assertEqual(cut.plan(self.root,self.p,self.data,self.tasks)['cut_mode'],'rough')
+
+    def test_partial_dialogue_cut_and_actual_late_word(self):
+        for change in ({'out':1.75},{'lines':[{'start':.4,'end':2.6}]},{'lines':[]}):
+            with self.subTest(change=change):
+                first=copy.deepcopy(self.dec['clips'][0])
+                self.dec['clips'][0].update(change)
+                with self.assertRaises(ValueError):self.strict()
+                self.dec['clips'][0]=first
+
+    def test_limits_use_actual_stream_not_container_and_protect_reaction(self):
+        self.meta['streams'][1]['duration']='1.90'
+        with self.assertRaisesRegex(ValueError,'对白'):self.strict()
+        self.meta['streams'][1]['duration']='3.04'
+        self.meta['streams'][0]['duration']='2.40'
+        with self.assertRaisesRegex(ValueError,'越界'):self.strict()
+        self.meta['streams'][0]['duration']='3.00'
+        self.dec['clips'][1]['keep'][0]['end']=1.8
+        with self.assertRaisesRegex(ValueError,'反应'):self.strict()
+
+    def test_bad_source_cannot_survive_as_a_different_take_or_padding(self):
+        for change in ({'take':'T1'},{'take':None},{'source_sha256':'1'*64},{'out':3.5},
+                       {'in':.002},{'out':float('nan')},{'keep':[]},{'reason':'  '}):
+            with self.subTest(change=change):
+                first=copy.deepcopy(self.dec['clips'][0])
+                self.dec['clips'][0].update(change)
+                with self.assertRaises(ValueError):self.strict()
+                self.dec['clips'][0]=first
+        self.tasks[0]['fingerprint']='old'
+        with self.assertRaisesRegex(ValueError,'输入'):self.strict()
+        self.tasks[0]['fingerprint']=inputs(self.root,self.p,self.data['shots'][0])
+        self.tasks.append(self.tasks[0])
+        with self.assertRaisesRegex(ValueError,'重复'):self.strict()
+        self.tasks.pop()
+        (self.root/'take0').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError,'摘要'):self.strict()
+        rough=cut.plan(self.root,self.p,self.data,self.tasks)
+        self.assertIsNone(rough['clips'][0]['take'])
+        self.assertTrue(rough['clips'][0]['issues'])
+
+    def test_read_only_cli_and_stdin_no_renderer_no_lock(self):
+        for name,obj in [('shots',self.data),('tasks',{'takes':self.tasks}),('project',self.p)]:
+            save(self.root/(name+'.json'),obj)
+        stdin=io.TextIOWrapper(io.BytesIO(json.dumps(self.dec).encode()))
+        with patch.object(sys,'stdin',stdin),patch.object(sys,'stdout',io.StringIO()) as out, \
+                patch.object(sys,'argv',['edit.py',str(self.root),'--plan-only','--decisions','-']), \
+                patch.object(edit,'render',side_effect=AssertionError),patch.object(edit,'lock',side_effect=AssertionError):
+            edit.main()
+        self.assertEqual(json.loads(out.getvalue())['timeline_duration'],3.75)
+
+    def test_editor_routes_exact_take_and_source_window_before_any_encoding(self):
+        save(self.root/'tasks.json',{'takes':self.tasks+[dict(self.tasks[0],id='newest')]})
+        self.p.update(width=720,height=1280)
+        with patch.object(edit,'run',side_effect=AssertionError), \
+                patch.object(edit,'preview_source',side_effect=ValueError('stop before decode')) as select:
+            with self.assertRaisesRegex(ValueError,'stop before decode'):
+                edit.render(self.root,self.p,self.data,preview=True,decisions=self.dec)
+        self.assertEqual(select.call_args.args[2:6],('A','T0',.25,2.25))
+        self.assertFalse((self.root/'outputs').exists())
+
+    def test_reordered_clips_and_non_preview_refused(self):
+        self.dec['clips'].reverse()
+        with self.assertRaisesRegex(ValueError,'原分镜顺序'):self.strict()
+        with self.assertRaisesRegex(ValueError,'正式验收'):
+            edit.render(self.root,self.p,self.data,preview=False,decisions=self.dec)
+
+if __name__=='__main__':unittest.main()
