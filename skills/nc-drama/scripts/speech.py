@@ -3,7 +3,7 @@ import argparse
 import asyncio
 import math
 from common import load, save, local, file_hash, digest, lock, stamp, audio_duration
-from timing import sync_timeline, voice_segments, mapped_words, retained_seconds
+from timing import sync_timeline, voice_segments, mapped_words, retained_seconds, validate_api_timeline
 
 
 def speech_key(p, s):
@@ -57,10 +57,8 @@ def generate(root, p, data, only=None):
     if p.get('audio_mode') != 'narration' or p.get('story_mode') == 'dialogue':
         raise ValueError('当前不是旁白项目；角色对白须走原生有声视频或已配置的对白/口型路线，禁止调用旁白TTS')
     changed = []
-    fixed = p.get('api_seconds') is not None
-    if fixed:
-        from timing import validate_api_timeline
-        validate_api_timeline(p, data['shots'])
+    validate_api_timeline(p, data['shots'])
+    managed = p.get('api_seconds') is not None
     tts = p.get('tts', {})
     lead, tail = float(tts.get('lead_seconds', .2)), float(tts.get('tail_seconds', .3))
     if lead < 0 or tail < 0:
@@ -74,7 +72,7 @@ def generate(root, p, data, only=None):
             cached = None
         if cached:
             planned = max(5, math.ceil(lead + cached['duration'] + tail))
-            if fixed and not s.get('voice_schedule'):
+            if managed and not s.get('voice_schedule'):
                 if lead + cached['duration'] + tail > retained_seconds(p, s) + 1e-7:
                     raise OverflowError(s['id'] + ' 已缓存旁白超过剪入窗口，请重排，不重新配音')
                 print(s['id'], '配音缓存有效')
@@ -107,13 +105,13 @@ def generate(root, p, data, only=None):
                        'words_file_sha256': file_hash(words_file), 'duration': duration}
         planned = max(5, math.ceil(lead + duration + tail))
         # Always preserve successful speech even when a sentence must be split.
-        if not fixed and planned <= p['max_shot_seconds'] and not s.get('voice_schedule'):
+        if not managed and planned <= p['max_shot_seconds'] and not s.get('voice_schedule'):
             s['seconds'] = max(s.get('seconds', 0), planned)
         sync_timeline(data)
         save(root / 'shots.json', data)
         if s.get('voice_schedule'):
             voice_segments(p, s, words, duration)
-        if fixed:
+        if managed:
             planned = retained_seconds(p, s)
             if not s.get('voice_schedule') and lead + duration + tail > planned + 1e-7:
                 raise ValueError(s['id'] + ' 旁白超过剪入窗口，配音已保留，请重排')

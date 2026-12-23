@@ -26,14 +26,30 @@ def source_window(shot):
     return start, stop
 
 
-def validate_api_length(project, shot):
+def _api_limit(project):
+    mode = project.get('duration_mode', 'fixed')
+    if mode not in ('fixed', 'dynamic'):
+        raise ValueError('duration_mode 只支持 fixed 和 dynamic')
     seconds = project.get('api_seconds')
-    if seconds is None:
-        return
-    if type(seconds) is not int or not 1 <= seconds <= 15:
+    if mode == 'dynamic':
+        if any(type(project.get(k)) is not int or project[k] != 15
+               for k in ('api_seconds', 'max_shot_seconds')):
+            raise ValueError('动态原片的 api_seconds 和 max_shot_seconds 须为 15 秒上限')
+    elif seconds is not None and (type(seconds) is not int or not 1 <= seconds <= 15):
         raise ValueError('api_seconds 必须是 1 至 15 的整数秒')
-    if number(shot.get('seconds')) != seconds:
-        raise ValueError(f"{shot.get('id','')} 每条 API 原片必须为 {seconds} 秒，包括尾条")
+    return seconds
+
+
+def validate_api_length(project, shot):
+    limit = _api_limit(project)
+    if limit is None:  # Legacy projects with no API length policy.
+        return
+    seconds = shot.get('seconds')
+    if project.get('duration_mode') == 'dynamic':
+        if type(seconds) is not int or not 1 <= seconds <= limit:
+            raise ValueError(f"{shot.get('id','')} 动态 API 原片必须为 1 至 {limit} 的整数秒")
+    elif number(seconds) != limit:
+        raise ValueError(f"{shot.get('id','')} 每条 API 原片必须为 {limit} 秒，包括尾条")
     start, stop = retained_window(project, shot)
     duration = stop - start
     execution = shot.get('execution', {})
@@ -52,7 +68,7 @@ def validate_api_length(project, shot):
 
 def validate_api_timeline(project, shots):
     """API length is per source. The registered edit is the sum of unrounded spans."""
-    if project.get('api_seconds') is None:
+    if _api_limit(project) is None:
         return
     for shot in shots:
         validate_api_length(project, shot)
@@ -92,7 +108,7 @@ def retained_seconds(project, shot):
 
 
 def retained_window(project, shot):
-    """Bounds on the source clock, including per-shot frame rounding for fixed API clips."""
+    """Bounds on the source clock, including per-shot frame rounding for API clips."""
     start, end = source_window(shot)
     if project.get('api_seconds') is not None:
         end = start + retained_seconds(project, shot)

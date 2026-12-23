@@ -62,6 +62,23 @@ class CutPlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '保留登记时长'):
             self.strict()
 
+    def test_dynamic_cut_cannot_slide_beyond_the_requested_source_even_with_extra_media(self):
+        self.p.update(duration_mode='dynamic', api_seconds=15, max_shot_seconds=15, target_seconds=3.75)
+        a,b = self.data['shots']
+        a.update(edit={'out':2.25}, execution={'cues':[dict(at=.3, until=.5, cue='关门')]})
+        b.update(edit={'out':1.5})
+        self.rebind()
+        self.assertEqual([c['frame_count'] for c in self.strict()['clips']], [54,36])
+        first,second = self.dec['clips']
+        first.update({'in':1/3, 'out':1/3 + 2.25})
+        with self.assertRaisesRegex(ValueError, '排演动作'):
+            self.strict()
+        first.update({'in':.25, 'out':2.5})
+        # B only requested two seconds. The mocked stream reports three.
+        second.update({'in':.75, 'out':2.25, 'keep':[{'start':.8, 'end':1.5, 'action':'抬眼'}]})
+        with self.assertRaisesRegex(ValueError, '出点不得超过原片'):
+            self.strict()
+
     def test_fixed_source_too_short_is_missing_in_rough_cut_and_never_padded(self):
         self.p.update(api_seconds=3, target_seconds=4)
         self.data['shots'][0].update(edit={'out':2})

@@ -93,7 +93,7 @@ def _apply(shot, item, row, p, video_end, audio_end):
     if first >= last or end > video_end + 1e-6:
         raise ValueError(sid + ' 选剪窗口越界，精确选剪不补帧')
     if p.get('api_seconds') is not None:
-        if end > p['api_seconds'] or last-first != shot_frames(shot, fps):
+        if end > shot['seconds'] or last-first != shot_frames(shot, fps):
             raise ValueError(sid + ' 选剪必须保留登记时长和逐镜帧数，出点不得超过原片')
     if row.get('source_sha256') != item['sha256']:
         raise ValueError(sid + ' 选剪清单与候选文件摘要不一致')
