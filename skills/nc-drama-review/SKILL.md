@@ -17,6 +17,8 @@ description: 审查短剧剧本、美术、分镜提示词、实际视频及成�
 
 视频选片与成片检查按[制作门槛](../nc-drama/references/production.md)提交workflow.py inspect结构化证据，再approve/post；单条note、ASR或技术解码不能替代。按[连续性](../nc-drama/references/continuity.md)实际连看相邻镜头；审查表演、叙事、时空定位与声音。遮盖局部错误却破坏作品形态，应重新打开整体问题，不记resolved。
 
+多章沿用现有逐镜、整段和全片审查。按全片镜序连看每处章界，检查前章选择的后果、人物知情程度、脸与声线、动作进度及声画衔接。对照 `handoffs` 检查“独立起势”是否实际依赖前镜结果。接动作须核对前镜真实剪出前末态和下镜起势。缺原片就保留动态待核，不能用分章通过代替全片结论。问题在原记录标注两侧镜号和实际切点。
+
 审查剧情短剧必须读[创作与执行契约](../nc-drama/references/creative-quality.md)。先检查戏剧性与观看承诺，不能只抓日夜、设备与结构。独立项目先 quality.py assess 后 review.py。看板整稿或全片导演审查通过后，服务用 engine-review 执行这两步。检查项必须引用真实B节拍/S镜号及具体观察。自动检查不能判断审美或证明人真的看听过；无法检查填uninspected，失败退回对应职责，不能伪造通过。媒体story/performance/audio检查需对照批准的剧情、表演与声音契约，实际效果达不到即失败，不因字段齐全放行。
 
 ## 整片复核
