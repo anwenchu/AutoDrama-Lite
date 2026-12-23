@@ -69,6 +69,8 @@ def validate_plan(data, plan, *, automatic=False):
 
 
 def configure(root, p, data, plan):
+    from timing import validate_api_timeline
+    validate_api_timeline(p, data['shots'])
     validate_plan(data, plan, automatic=auto_enabled(p))
     w = state(root)
     w.setdefault('history',[]).append({'event':'configure','old_plan':w.get('plan'),'at':stamp()})
@@ -101,12 +103,11 @@ def _mix_windows(p, data):
     """Absolute source windows for whole-film audio, using edit.render's actual frame boundaries."""
     if p.get('audio_mode') != 'external' and not p.get('bgm'):
         return {}
-    from timing import shot_duration
-    from math import floor
+    from timing import shot_frames
     windows = {}
     frame = 0
     for shot in data['shots']:
-        end = frame + floor(shot_duration(shot) * p['fps'] + .001)
+        end = frame + shot_frames(shot, p['fps'])
         windows[shot['id']] = [frame, end]
         frame = end
     return windows

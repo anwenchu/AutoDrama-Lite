@@ -26,14 +26,77 @@ def source_window(shot):
     return start, stop
 
 
+def validate_api_length(project, shot):
+    seconds = project.get('api_seconds')
+    if seconds is None:
+        return
+    if type(seconds) is not int or not 1 <= seconds <= 15:
+        raise ValueError('api_seconds 必须是 1 至 15 的整数秒')
+    if number(shot.get('seconds')) != seconds:
+        raise ValueError(f"{shot.get('id','')} 每条 API 原片必须为 {seconds} 秒，包括尾条")
+    start, stop = retained_window(project, shot)
+    duration = stop - start
+    execution = shot.get('execution', {})
+    if not isinstance(execution, dict):
+        raise ValueError('execution 必须为有效的排演对象')
+    for label, rows, offset in (
+        ('动作', execution.get('cues', []), start),
+        ('对白', shot.get('dialogue', []), start if project.get('audio_mode', 'native') == 'native' else 0),
+    ):
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError(f"{shot.get('id','')} {label}排演必须为对象列表")
+        for index, row in enumerate(rows, 1):
+            if not offset <= number(row.get('at')) < number(row.get('until')) <= offset + duration + 1e-7:
+                raise ValueError(f"{shot.get('id','')} 第 {index} 个{label}超出实际剪入帧，禁止截断")
+
+
+def validate_api_timeline(project, shots):
+    """API length is per source. The registered edit is the sum of unrounded spans."""
+    if project.get('api_seconds') is None:
+        return
+    for shot in shots:
+        validate_api_length(project, shot)
+    total = math.fsum(shot_duration(shot) for shot in shots)
+    if not shots or abs(total - number(project.get('target_seconds'))) > 1e-6:
+        raise ValueError('各条 API 视频的剪入总时长与登记时长不一致')
+
+
 def shot_duration(shot):
     edit = shot.get('edit', {})
+    if not isinstance(edit, dict):
+        raise ValueError('剪辑窗口必须是对象')
     start = number(edit.get('in', 0))
     out = edit.get('out')
     duration = number(shot['seconds']) if out is None else number(out) - start
     if start < 0 or duration <= 0 or (out is not None and number(out) > start + number(shot['seconds']) + .02):
         raise ValueError('剪辑入出点超出计划镜长')
     return duration
+
+
+def shot_frames(shot, fps):
+    """Round once per shot. Unused subframes never carry to a different clip."""
+    fps = number(fps)
+    if not 0 < fps <= 1000:
+        raise ValueError('帧率无效')
+    frames = math.floor(shot_duration(shot) * fps + .001)
+    if frames < 1:
+        raise ValueError(str(shot.get('id', '')) + ' 镜段不足一帧')
+    return frames
+
+
+def retained_seconds(project, shot):
+    if project.get('api_seconds') is None:
+        return shot_duration(shot)
+    fps = number(project.get('fps', 24))
+    return shot_frames(shot, fps) / fps
+
+
+def retained_window(project, shot):
+    """Bounds on the source clock, including per-shot frame rounding for fixed API clips."""
+    start, end = source_window(shot)
+    if project.get('api_seconds') is not None:
+        end = start + retained_seconds(project, shot)
+    return start, end
 
 
 def sync_timeline(data):
@@ -83,12 +146,13 @@ def validate_schedule(shot, duration=None):
 
 def voice_segments(p, shot, words, audio_duration, duration=None):
     """Map actual WordBoundary events to scheduled windows, cutting only in a measured gap."""
-    limit = shot_duration(shot) if duration is None else number(duration)
+    limit = retained_seconds(p, shot) if duration is None else number(duration)
+    tolerance = 1e-7 if p.get('api_seconds') is not None else .02
     validate_schedule(shot, limit)
     total = number(audio_duration)
     if not shot.get('voice_schedule'):
         at = number(p.get('tts', {}).get('lead_seconds', .2))
-        if at < 0 or at + total > limit + .02:
+        if at < 0 or at + total > limit + tolerance:
             raise ValueError('裁切后镜长放不下旁白，禁止截断声音')
         return [{'source_start': 0, 'source_end': total, 'at': at, 'words': words}]
     if not words:
@@ -122,7 +186,7 @@ def voice_segments(p, shot, words, audio_duration, duration=None):
                 raise ValueError('口播分段没有完整实测单词，不能裁静音')
             start = max(start, selected[0]['start'] - .06)
             end = min(end, selected[-1]['end'] + .12)
-        if part['at'] + end - start > part['until'] + .02:
+        if part['at'] + end - start > min(limit, part['until']) + tolerance:
             raise ValueError('口播分段长于指定窗口，需调整导演时间或重新配音，不能截断')
         result.append({'source_start': start, 'source_end': end, 'at': part['at'], 'words': selected})
     return result

@@ -37,7 +37,11 @@ class NarrationTest(unittest.TestCase):
             grok.build_body(self.root, self.p, self.s, grok.DEFAULT)
 
     def test_official_grok_submit_poll_contract(self):
-        save(self.root / 'provider.json', grok.DEFAULT)
+        # This transport fixture tests the two-second request, with no live rates.
+        from datetime import datetime, timezone
+        fixture = dict(verified_at=datetime.now(timezone.utc).date().isoformat(), source='offline fixture',
+                       video={grok.DEFAULT['model']: {grok.DEFAULT['resolution']: '.01'}})
+        save(self.root / 'provider.json', dict(grok.DEFAULT, pricing=fixture))
         self.p['audio_mode'] = 'native'
         save(self.root / 'project.json', self.p)
         self.review()

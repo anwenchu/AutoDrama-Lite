@@ -1,7 +1,6 @@
 """Plan or render a local cut from existing native-dialogue, narrated or mixed takes."""
 import argparse
 import json
-import math
 import re
 from pathlib import Path
 import shutil
@@ -9,7 +8,7 @@ import tempfile
 from common import (read, save, load, inputs, preflight, lock, local, probe,
                     file_hash, binary, run, stamp, audio_duration)
 from speech import checked_speech, read_words
-from timing import voice_segments, timeline_errors, shot_duration
+from timing import voice_segments, timeline_errors, shot_frames, validate_api_timeline
 from graphics import compile_graphics
 import source_cut
 
@@ -24,9 +23,9 @@ def frame_count(path):
     return count
 
 
-def preview_source(root, tasks, shot_id, required, start, duration, ff):
+def preview_source(root, tasks, shot_id, required, start, duration, ff, *, require_full=False):
     """Ordinary previews fall back. An explicit sequence never changes the requested take."""
-    failures = 0
+    failures = set()
     candidates = [item for item in tasks if item.get('id') == required] if required else reversed(tasks)
     if required and len(candidates) != 1:
         raise ValueError(shot_id + ' 指定候选不存在或不唯一')
@@ -39,15 +38,20 @@ def preview_source(root, tasks, shot_id, required, start, duration, ff):
             if not path.is_file() or file_hash(path) != item['sha256']:
                 continue
             meta = probe(path)
+            if require_full and start + duration > meta['duration'] + 1e-6:
+                failures.add('short_source')
+                continue
             if meta['duration'] <= start:
                 continue
             run([ff, '-v', 'error', '-nostdin', '-xerror', '-ss', str(start),
                  '-i', str(path), '-t', str(duration), '-map', '0:v:0', '-map', '0:a:0?', '-f', 'null', '-'])
         except (ValueError, OSError, KeyError, TypeError):
-            failures += 1
+            failures.add('decode_failure')
             continue
         return item, path, meta, failures
     if required:
+        if 'short_source' in failures:
+            raise ValueError(shot_id + ' 指定候选不可用，原片时长不足，禁止补帧')
         raise ValueError(shot_id + ' 指定候选不可用，未改选其他版本')
     return None, None, None, failures
 
@@ -59,6 +63,7 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
         raise ValueError('剪辑任务编号仅适用于本地预览')
     if not preview and preflight_shots is not None:
         raise ValueError('正式导出必须完成全片预审，不能使用局部范围')
+    validate_api_timeline(p, data['shots'])
     if timeline_errors(data):
         raise ValueError('; '.join(timeline_errors(data)))
     from auto_flow import enabled as auto_enabled
@@ -93,23 +98,22 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
         for i, s in enumerate(data['shots']):
             t = next((t for t in tasks if t['id'] == s.get('selected_take')), None)
             start = float(s.get('edit', {}).get('in', 0))
-            frames = math.floor(shot_duration(s) * fps + .001)
+            frames = shot_frames(s, fps)
             decision = plan['clips'][i] if plan else None
             if decision:
                 start, frames = decision['in'], decision['frame_count']
                 t = next(t for t in tasks if t['id'] == decision['take'])
-            if frames <= 0:
-                raise ValueError(s['id'] + ' 镜段不足一帧')
             duration = frames / fps
             end = start + duration
-            decode_failures = 0
+            failures = set()
             if auto_preview:
                 explicit = s['id'] in (preflight_shots or ())
                 required = decision['take'] if decision else (s.get('selected_take') if explicit else None)
                 if explicit and not required:
                     raise ValueError(s['id'] + ' 缺少明确指定的候选')
-                t, source, candidate_meta, decode_failures = preview_source(
-                    root, tasks, s['id'], required, start, duration, ff)
+                t, source, candidate_meta, failures = preview_source(
+                    root, tasks, s['id'], required, start, duration, ff,
+                    require_full=p.get('api_seconds') is not None)
                 valid = bool(t)
             else:
                 if preview and t is None:
@@ -126,7 +130,9 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
             risks, padding = [], []
             placeholder_kind = None
             preview_issues = []
-            if decode_failures:
+            if 'short_source' in failures:
+                preview_issues.append('原片短于剪入窗口，预览沿用上一版' if valid else '原片短于剪入窗口，预览使用占位画面')
+            if 'decode_failure' in failures:
                 risks.append('decode_failure')
                 preview_issues.append('较新视频解码失败，预览沿用上一版' if valid else '视频解码失败，预览使用占位画面')
             video_padding = 0
@@ -140,7 +146,7 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
                         risks.append('unverified_input')
                         preview_issues.append('无法核实素材输入版本')
                 meta = candidate_meta if auto_preview else probe(source)
-                if decision and end > meta['duration'] + 1e-6:
+                if (decision or p.get('api_seconds') is not None) and end > meta['duration'] + 1e-6:
                     raise ValueError(s['id'] + ' 选剪原片时长不足，禁止补帧')
                 if end > meta['duration'] + .02:
                     if not auto_preview or start >= meta['duration']:

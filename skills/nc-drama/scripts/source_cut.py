@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 from common import file_hash, inputs, local, media_info
-from timing import number, shot_duration
+from timing import number, shot_frames, validate_api_timeline
 
 
 def read_decisions(name):
@@ -92,6 +92,9 @@ def _apply(shot, item, row, p, video_end, audio_end):
     start, end = first/fps, last/fps
     if first >= last or end > video_end + 1e-6:
         raise ValueError(sid + ' 选剪窗口越界，精确选剪不补帧')
+    if p.get('api_seconds') is not None:
+        if end > p['api_seconds'] or last-first != shot_frames(shot, fps):
+            raise ValueError(sid + ' 选剪必须保留登记时长和逐镜帧数，出点不得超过原片')
     if row.get('source_sha256') != item['sha256']:
         raise ValueError(sid + ' 选剪清单与候选文件摘要不一致')
     if not isinstance(row.get('reason'),str) or not row['reason'].strip():
@@ -111,7 +114,7 @@ def _apply(shot, item, row, p, video_end, audio_end):
         if p['audio_mode'] not in ('external','narration'):
             raise ValueError(sid + ' 缺少有效声音路线')
         if (start != shot.get('edit',{}).get('in',0)
-                or last-first != math.floor(shot_duration(shot)*fps+.001)):
+                or last-first != shot_frames(shot, fps)):
             raise ValueError(sid + ' 改变切点需先重新对齐旁白、字幕或外部混音')
     return start, last-first
 
@@ -121,6 +124,7 @@ def plan(root,p,data,tasks,decisions=None):
     shots, fps = data['shots'], number(p['fps'])
     if not 0 < fps <= 1000 or not shots or len({s['id'] for s in shots})!=len(shots):
         raise ValueError('帧率无效或原分镜缺失、重复')
+    validate_api_timeline(p, shots)
     precise = decisions is not None
     if precise:
         rows = decisions.get('clips')
@@ -141,13 +145,13 @@ def plan(root,p,data,tasks,decisions=None):
                 raise ValueError(sid + ' 指定候选不存在、重复或不属于本镜')
             candidates = matches
         start = number(shot.get('edit',{}).get('in',0))
-        frames = math.floor(shot_duration(shot)*fps+.001)
+        frames = shot_frames(shot, fps)
         used = None
-        if frames < 1:
-            raise ValueError(sid + ' 镜段不足一帧')
         for item in reversed(candidates):
             try:
                 video_end, audio_end = _source(root, item, sid)
+                if not precise and p.get('api_seconds') is not None and start + frames/fps > video_end + 1e-6:
+                    raise ValueError(sid + ' 原片不足，不能补帧')
                 if not precise and start>=video_end:
                     raise ValueError(sid + ' 入点超出原片')
             except (ValueError,OSError,KeyError,TypeError) as exc:
@@ -178,7 +182,7 @@ def plan(root,p,data,tasks,decisions=None):
                         protect_dialogue(shot,start,start+frames/fps,audio_end)
                     except ValueError as exc:
                         issues.append(str(exc))
-        if p.get('creative_version') == 2:
+        if p.get('creative_version') == 2 or (p.get('api_seconds') is not None and shot.get('execution', {}).get('cues')):
             try:
                 _protect_actions(shot,start,start+frames/fps)
             except ValueError as exc:

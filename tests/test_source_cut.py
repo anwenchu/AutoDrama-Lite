@@ -46,6 +46,42 @@ class CutPlanTest(unittest.TestCase):
         for item, shot in zip(self.tasks,self.data['shots']):
             item['fingerprint'] = inputs(self.root,self.p,shot)
 
+    def test_fixed_source_slides_without_swapping_frames_or_clipping_actions(self):
+        self.p.update(api_seconds=3, target_seconds=3.75, creative_version=2)
+        a,b = self.data['shots']
+        a.update(edit={'in':0,'out':2.25}, execution={'cues':[dict(at=.3, until=.5, cue='关门')]})
+        b.update(seconds=3, edit={'in':0, 'out':1.5}, execution={'cues':[]})
+        self.rebind()
+        self.assertEqual([c['frame_count'] for c in self.strict()['clips']], [54,36])
+        first,second = self.dec['clips']
+        first.update({'in':1/3,'out':1/3+2.25})
+        with self.assertRaisesRegex(ValueError, '排演动作'):
+            self.strict()
+        first.update({'in':.25, 'out':2.5-1/24})
+        second['out'] += 1/24
+        with self.assertRaisesRegex(ValueError, '保留登记时长'):
+            self.strict()
+
+    def test_fixed_source_too_short_is_missing_in_rough_cut_and_never_padded(self):
+        self.p.update(api_seconds=3, target_seconds=4)
+        self.data['shots'][0].update(edit={'out':2})
+        self.data['shots'][1].update(seconds=3, edit={'out':2})
+        self.rebind()
+        self.meta['streams'][0]['duration']='1.99'
+        result = cut.plan(self.root,self.p,self.data,self.tasks)
+        self.assertTrue(all(c['take'] is None and any('不能补帧' in r for r in c['issues'])
+                            for c in result['clips']))
+        with self.assertRaisesRegex(ValueError, '不补帧'):
+            self.strict()
+
+    def test_fixed_preview_skips_short_sources_before_decode(self):
+        with patch.object(edit, 'probe', return_value={'duration':1.99}), patch.object(edit,'run',side_effect=AssertionError):
+            result = edit.preview_source(self.root,self.tasks,'A',None,0,2,'unused',require_full=True)
+            self.assertIsNone(result[0])
+            self.assertEqual(result[3], {'short_source'})
+            with self.assertRaisesRegex(ValueError, '禁止补帧'):
+                edit.preview_source(self.root,self.tasks,'A','T0',0,2,'unused',require_full=True)
+
     def test_rehearsal_protects_unlisted_late_and_early_motion(self):
         self.p['creative_version']=2
         self.meta['streams'][0]['duration']='4.0'

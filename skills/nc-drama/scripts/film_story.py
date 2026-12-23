@@ -6,7 +6,7 @@ decision, never a consequence of these fields being present.
 import re
 
 from rehearsal import _spoken_parts
-from timing import source_window, validate_schedule
+from timing import retained_window, validate_schedule
 
 
 ROLES = ('hook', 'turn', 'payoff')
@@ -93,7 +93,7 @@ def screen_issues(shot, body):
 
 def _events(project, shot, phrase):
     """Yield local *edited* times. Never invent a timestamp for unscheduled sound."""
-    start, end = source_window(shot)
+    start, end = retained_window(project, shot)
     execution = shot.get('execution', {})
     native = project.get('audio_mode', 'native') == 'native'
     for key, rows, shift in [('cue', execution.get('cues', []), start),
@@ -112,7 +112,7 @@ def _events(project, shot, phrase):
             # Don't assume an untimed sound survives a trim.
             yield 'sound', foreground, None, None
     if project.get('audio_mode') == 'narration':
-        validate_schedule(shot)
+        validate_schedule(shot, end-start)
         for row in shot.get('voice_schedule') or []:
             yield 'narration', row['text'], row['at'], row['until']
     for row in shot.get('sfx', []):

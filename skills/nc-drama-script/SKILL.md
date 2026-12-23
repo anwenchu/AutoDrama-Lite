@@ -7,6 +7,8 @@ description: 创作或修改 AI 剧情短剧的故事、人物动机、动作节
 
 # 短剧编剧
 
+指定采用原作或章节时，先执行[保真转写](../nc-drama/references/writing.md#指定原作的保真转写)。逐段核对剧情、逐字核对台词，原文不全或存在未经授权的改动不得通过。下文原创优化和自动修订仅适用于获准改写的范围。
+
 先找观众舍不得划走的那个瞬间，再找通向它的最短一场戏。构思时比较两条真正不同的走法，例如外力突然改变局面，或者人物自信地解决麻烦却把事弄得更糟。保留更有角色味、且能拍清的一条。定稿后的改动遵守现有权限。新项目按[全片主线](../nc-drama/references/film-story.md)记录 expectation、effect 和 arc。
 
 尽早让人看出人物正在争什么、最怕失去什么。用对手的反应、误解或迟迟不察觉，让原本有把握的办法越来越难奏效。短笑话可以靠两人对同一件事的不同理解成立。长一些的戏要让前一场的结果逼出后一场的选择。若中段各场交换顺序依旧成立，检查是否只在罗列遭遇。
@@ -19,7 +21,7 @@ description: 创作或修改 AI 剧情短剧的故事、人物动机、动作节
 
 常规入口先读[共享运行与阶段交接](../nc-drama/references/runtime.md)。共用同级 nc-drama/scripts，缺件时说明，禁止复制引擎或另建状态。
 
-输入：原始故事/创作需求、目标时长、已有 script.md 和人物表。读 [编剧规则](../nc-drama/references/writing.md) 和 [审查标准](../nc-drama/references/review.md)。
+先核对原始故事、创作需求、已有 script.md 和人物表。普通看板项目设有 `api_seconds` 时按[先预剪再分条](../nc-drama/references/automatic-mode.md#先预剪再分条)与导演对戏。对白、听者反应、动作和画面信息共同决定节奏，生成规格不决定台词长度。未设该字段时沿用原目标时长。读 [编剧规则](../nc-drama/references/writing.md) 和 [审查标准](../nc-drama/references/review.md)。
 
 当品牌产品操作承担关键因果时，参考 [产品操作与道具闭环](../nc-drama/references/product-action.md)，把结果写成可见的操作和反馈；不以旁白、榜单代替全部关键事件。
 

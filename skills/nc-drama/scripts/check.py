@@ -1,6 +1,5 @@
 """Initialize, validate and export a small drama project; no API calls."""
 import argparse
-import math
 from pathlib import Path
 import re
 from common import read, save, load, file_hash, local, fingerprint, lock
@@ -62,10 +61,12 @@ def validate(root, p, data):
     if data.get('script_sha256') != file_hash(root / 'script.md'):
         errors.append('剧本已变化或尚未核对：请复查分镜并更新 script_sha256')
     from rehearsal import modern
-    from timing import number, shot_duration, source_window, timeline_errors, validate_schedule
+    from timing import (number, retained_seconds, shot_frames, source_window, timeline_errors,
+                        validate_schedule, validate_api_timeline)
     from graphics import validate_graphics
     try:
         errors.extend(timeline_errors(data))
+        validate_api_timeline(p, data['shots'])
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         errors.append('时间轴错误：' + str(e))
     post_plan = root / 'post-plan.json'
@@ -82,8 +83,9 @@ def validate(root, p, data):
     for s in shots:
         sid = s.get('id', '')
         try:
-            validate_schedule(s)
-            validate_graphics(s)
+            duration = retained_seconds(p, s)
+            validate_schedule(s, duration)
+            validate_graphics(s, duration)
         except (ValueError, KeyError, TypeError) as e:
             errors.append(sid + ' 后期数据错误：' + str(e))
         if not re.fullmatch(r'[A-Za-z0-9_-]+', sid) or sid in ids:
@@ -140,7 +142,8 @@ def validate(root, p, data):
             if 'at' in d or 'until' in d:
                 try:
                     # Native dialogue is timed on the source, not the shortened edit.
-                    limit = number(s['seconds']) if modern(p) and p.get('audio_mode')=='native' else shot_duration(s)
+                    native_source = p.get('audio_mode') == 'native' and (modern(p) or p.get('api_seconds') is not None)
+                    limit = number(s['seconds']) if native_source else retained_seconds(p, s)
                     if not 0 <= number(d['at']) < number(d['until']) <= limit + .001:
                         errors.append(f'{sid} 对白计划窗口超出镜段')
                 except (KeyError,ValueError,TypeError):
@@ -179,7 +182,7 @@ def validate(root, p, data):
     if required != script_beats:
         errors.append('required_beats 与剧本实际节拍编号不一致')
     if shots and all(isinstance(s.get('seconds'), (int, float)) for s in shots):
-        if modern(p):
+        if modern(p) or p.get('api_seconds') is not None:
             # Keep source seconds for generation. The target belongs to the
             # edit, whose renderer rounds down each retained span to frames.
             try:
@@ -188,11 +191,8 @@ def validate(root, p, data):
                     raise ValueError('帧率必须为正数')
                 frames = 0
                 for shot in shots:
-                    start, stop = source_window(shot)
-                    count = math.floor((stop - start) * fps + .001)
-                    if count < 1:
-                        raise ValueError(str(shot.get('id', '')) + ' 镜段不足一帧')
-                    frames += count
+                    source_window(shot)
+                    frames += shot_frames(shot, fps)
                 total = frames / fps
             except ValueError as exc:
                 errors.append('剪辑时长错误：' + str(exc))

@@ -20,7 +20,7 @@ except ImportError:
     imageio_ffmpeg = None
 
 
-@unittest.skipUnless(imageio_ffmpeg, '可选测试需要 imageio-ffmpeg；核心脚本不依赖它')
+@unittest.skipUnless(os.environ.get('FFMPEG_BIN') or imageio_ffmpeg, '可选测试需要 FFMPEG_BIN 或 imageio-ffmpeg')
 class RealRenderTest(unittest.TestCase):
     def test_narration_ass_sfx_and_ducked_bgm(self):
         try:
@@ -28,7 +28,7 @@ class RealRenderTest(unittest.TestCase):
         except ImportError:
             self.skipTest('pysubs2 not installed')
         import speech
-        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        ff = os.environ.get('FFMPEG_BIN') or imageio_ffmpeg.get_ffmpeg_exe()
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {'FFMPEG_BIN': ff}):
             root = Path(temp) / 'film'
             check.init(root, creative_policy=None)
@@ -74,7 +74,7 @@ class RealRenderTest(unittest.TestCase):
             self.assertTrue(any(px[0]>180 and px[1]>180 for px in pixels))
 
     def test_two_clips_normalize_and_decode(self):
-        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        ff = os.environ.get('FFMPEG_BIN') or imageio_ffmpeg.get_ffmpeg_exe()
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {'FFMPEG_BIN': ff}):
             root = Path(temp) / 'film'
             check.init(root, creative_policy=None)

@@ -51,6 +51,8 @@ def build_body(root, p, s, config):
         raise ValueError('对白短剧不能切换成旁白路线；原生对白使用native，外部对白需实际对口型流程')
     seconds = s['seconds']
     validate_duration(seconds)
+    from timing import validate_api_length
+    validate_api_length(p, s)
     if s.get('references') and not s.get('first_frame'):
         raise ValueError('图生视频必须明确 first_frame；角色参考图应先合成镜头首帧')
     from quality import generation_prompt, validate_edges

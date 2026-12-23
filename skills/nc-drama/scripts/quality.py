@@ -5,6 +5,7 @@ import re
 import film_story
 from common import read, save, load, file_hash, digest, local, lock, stamp
 from rehearsal import modern, rehearse, cuts
+from timing import retained_seconds, validate_api_length
 from audience import validate_audience
 
 POLICY = 'enterprise-v1'
@@ -87,9 +88,18 @@ def prompt_block(p, s):
     return MARKER + '\n' + json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
 
 
+def _brief_shot(p, s):
+    seconds = retained_seconds(p, s) if p.get('api_seconds') is not None else s.get('seconds')
+    return type(seconds) in (int, float) and seconds < 2
+
+
 def prompt_diagnostics(p, s, *, timeline=None):
     """Return narrow, explainable risks; findings are not media or quality proof."""
     findings = []
+    try:
+        validate_api_length(p, s)
+    except ValueError as exc:
+        return [dict(shot=s.get('id'), code='window', severity='blocker', evidence=str(exc))]
     body = s['prompt'].split(MARKER, 1)[0] if isinstance(s.get('prompt'),str) else ''
     cast = {c.get('id'): c.get('name', '') for c in p.get('characters', [])}
     for d in s.get('dialogue', []):
@@ -118,8 +128,7 @@ def prompt_diagnostics(p, s, *, timeline=None):
             findings.append({'code':'speaker_mouth_timing_ambiguous','severity':'warning',
                 'shot':s.get('id'), 'speaker':speaker,
                 'evidence':'说话人的表演说明含“闭嘴听完”；需明确是听别人说话的时段还是全句闭嘴'})
-        duration = s.get('seconds')
-        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration < 2:
+        if _brief_shot(p, s):
             findings.append({'code':'brief_dialogue_shot','severity':'warning',
                 'shot':s.get('id'), 'speaker':speaker,
                 'evidence':'对白镜头短于2秒；需按实际台词、表演与切点复核，短镜并非自动失败'})
@@ -256,7 +265,7 @@ def validate_direction(p, data, *, root=None, complete=False):
         for a in acting:
             require_text(a, ACTING_FIELDS, sid + ' performance')
         require_text(s.get('cinema'), ('scene', 'dramatic_change', 'staging', 'camera_motivation', 'cut_motivation', 'reaction_time', 'screen_treatment'), sid + ' cinema')
-        if s.get('dialogue') and isinstance(s.get('seconds'), (int,float)) and not isinstance(s.get('seconds'),bool) and s['seconds'] < 2:
+        if s.get('dialogue') and _brief_shot(p, s):
             require_text(s['cinema'], ('short_shot_reason',), sid + ' cinema')
         require_text(s.get('sound'), SOUND_FIELDS, sid + ' sound')
         require_text(s.get('execution'), ('strategy', 'fallback', 'capability_evidence'), sid + ' execution')

@@ -2,7 +2,7 @@
 from math import isfinite
 import re
 
-from timing import source_window
+from timing import retained_window
 
 
 # Dialogue occurrences in a quoted performance beat outrank loose mentions.
@@ -72,7 +72,7 @@ def rehearse(project, shot, body):
         note('duration', '缺少有效镜长')
         return out, timeline
     try:
-        start,stop = source_window(shot)
+        start,stop = retained_window(project, shot)
     except ValueError as exc:
         note('cut_range', str(exc))
         return out, timeline
