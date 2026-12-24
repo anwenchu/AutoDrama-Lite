@@ -2,7 +2,7 @@
 
 ## 专业创作工作流（enterprise-v1）
 
-新项目默认启用创作门槛。观看承诺与人物策略 → 完整剧本与因果升级 → 当前版本创作审查 → 分镜表演/对白/声音与能力方案 → 提示词编译与导演审查 → 已有美术/预算/预审 → 代表性连续样片 → 分批生成与实际拼接验收 → 正式全片视听验收。
+新项目默认启用创作门槛。观看承诺与人物策略 → 完整剧本与因果升级 → 当前版本创作审查 → 分镜表演/对白/声音与能力方案 → 提示词编译与导演审查 → 已有美术/授权/预审 → 代表性连续样片 → 分批生成与实际拼接验收 → 正式全片视听验收。
 
 详细数据格式、命令和停止条件见[创作与执行契约](skills/nc-drama/references/creative-quality.md)。剧本产出script.md＋creative.json，导演产出含performance/sound/execution的shots.json，审查产出creative-reviews.json与原有reviews.json。检查器能阻止缺失、过期和未审查交接，不能自动证明剧情精彩。
 
@@ -22,7 +22,7 @@ enable用于旧项目显式迁移；新项目无需重复。binding值必须写�
 这是单机生产流程的创作门槛升级；不是已交付多租户企业平台或已证明高成片率。队列服务、持久化事务、权限隔离、监控与灾备仍需工程实现及运营验证。
 
 
-**人物对白剧本 → 定妆/场景/首帧 → Grok原生对白与口型视频 → 实际声音审查/字幕对齐 → FFmpeg合成。**
+**人物对白剧本 → 定妆/场景/首帧 → Grok 或 Seedance 原生对白视频 → 实际声音审查/字幕对齐 → FFmpeg合成。**
 
 新项目默认角色对白与原生音轨；用户明确选择解说、口述或旁白时，才启用EdgeTTS旁白路线。
 
@@ -45,7 +45,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 cp .env.example .env
-# 编辑 .env，填入 XAI_API_KEY
+# 编辑 .env，Grok 填 XAI_API_KEY，Seedance 填 ARK_API_KEY
 ```
 
 FFmpeg/FFprobe 可设 `FFMPEG_BIN` / `FFPROBE_BIN`。自动从项目目录 `.env` 读取密钥；其次读取命令工作目录 `.env`，已有环境变量优先。仅支持 KEY=value 和可选成对引号，不执行 shell 或变量展开。macOS 默认字幕字体 PingFang SC；其他平台在 project.subtitles.font 设置已安装字体。安装脚本依赖不等于系统已安装 FFmpeg。
@@ -84,7 +84,7 @@ python skills/nc-drama/scripts/check.py fingerprint projects/my-drama
 
 `source-hash` 结果写入 shots.script_sha256 前先复核剧本与分镜。实际审查后用 review.py 记录 script/art/director 阶段，再记录 preflight；不手写汇总 pass（详见 skills/nc-drama/references/review.md）。配音后总时长偏差过大需调节剧本/目标，不强行截断音频。
 
-5. 预览请求，获授权后生成和下载。`plan` 不联网、不计费。
+5. 预览请求。`plan` 不联网。完成[制作约定和镜头范围授权](skills/nc-drama/references/production.md#范围授权与重拍)并通过预审后才能提交。
 
 ```bash
 python skills/nc-drama/scripts/video.py plan projects/my-drama S001
@@ -106,14 +106,13 @@ python skills/nc-drama/scripts/edit.py projects/my-drama
 
 ```text
 projects/my-drama/
-├── project.json      # 人物、风格、音色、字幕、BGM、预算授权与额度
+├── project.json      # 人物、风格、音色、字幕、BGM 和制作策略
 ├── source.md / script.md
 ├── assets.json       # 定妆/场景/道具/首帧及候选、引用和审查
 ├── shots.json        # 旁白、镜头、首帧、配音缓存、选片和裁切点
 ├── reviews.json      # 当前内容的生成前审查
 ├── tasks.json        # 视频任务 ID、素材与状态
-├── charges.json      # 请求报价预留与已核实账单结算
-├── provider.json     # 官方 Grok 配置，密钥只从环境读取
+├── provider.json     # Grok 或 Seedance 的视频配置，密钥只从环境读取
 ├── assets/           # 所有图片候选
 ├── audio/            # 配音、词级边界、用户提供的 BGM/SFX
 ├── videos/           # 视频候选
@@ -122,11 +121,11 @@ projects/my-drama/
 
 ## 已验证与边界
 
-- Grok 默认 `grok-imagine-video-1.5-lite`，原生对白有声图生视频；角色、场景、道具和首帧默认使用内置 GPT Image（imagegen），经 `art.py plan → 内置出图 → import → approve → bind` 进入项目。`provider.json` 默认 `image_provider: "builtin"`；XAI_API_KEY 只用于视频，不需要额外 OpenAI Key。内置出图额度由宿主管理，不计入本地 Grok 预算。
+- 视频默认使用 Grok 1.5 Lite，可选 Seedance 2.0 或 Fast。角色、场景、道具和首帧继续使用内置 GPT Image，经 `art.py plan → 内置出图 → import → approve → bind` 进入项目。`provider.json` 默认 `image_provider: "builtin"`。视频密钥只用于对应的视频服务。
 - EdgeTTS 实际在线样例已返回音频及词级时间戳；成功配音缓存复用。它仍依赖在线服务可用性。
-- 本地字幕、音效、BGM 压低与真实 FFmpeg 渲染已测试。Grok 视频及历史图片恢复/下载完成接口适配与模拟测试；内置 GPT Image 工作流尚未做实际出图验收，**没有调用真实付费 API**。
+- 本地字幕、音效、BGM 压低与真实 FFmpeg 渲染已测试。视频生成与下载可在本地模拟验证；内置 GPT Image 工作流尚未做实际出图验收，**没有调用真实付费 API**。
 - 首帧不保证视频绝对不漂移；approve 记录实际看图/看视频的结论，并非自动美学识别。动态质量、中文发音/字幕、角色连续性仍须检查。
-- 结构化授权、费用报价和预留账本在API提交前执行；预算备注仅作说明。一次一镜，提交不明先查远端任务，下载失败只重下载。无常驻 worker，也无字节级续传。
+- 提交前核对当前镜头的授权、版本、首帧、审查和已有任务。结果不明时先恢复原任务，下载失败仅重新下载。独立项目没有常驻 worker。
 - 不自动生成/下载 BGM/SFX，不自动做复杂卡点或口型修复；可导入用户素材。显式旁白及external路线仍支持。
 
 [来源与取舍](docs/research.md) · [验证记录](docs/validation.md)
@@ -135,7 +134,7 @@ projects/my-drama/
 
 | 调用 | 职责 |
 |---|---|
-| `$nc-drama` | 总控：查看进度、恢复任务、预算、专业交接 |
+| `$nc-drama` | 总控：查看进度、恢复任务、范围授权、专业交接 |
 | `$nc-drama-script` | 编剧：故事、人物、节拍、旁白对白 |
 | `$nc-drama-art` | 美术：角色定妆、场景道具、首帧一致性 |
 | `$nc-drama-director` | 导演：场面调度、分镜、运镜、视频提示词 |
@@ -155,13 +154,9 @@ python skills/nc-drama/scripts/status.py projects/my-drama
 
 新项目默认分阶段审查。实际审查后使用 `review.py PROJECT script|art|director|preflight|post --verdict pass|fail --note '具体证据'`，必要时 `--findings findings.json`；未解决重大问题不能通过。导出文件存在不等于验收通过。
 
-### 付费预算
+### 视频授权
 
-旧版“只有预算备注”已移除。未授权/零额度/未知报价在联网前拒绝提交。只有用户明确授权时，执行：
-```bash
-python skills/nc-drama/scripts/budget.py configure projects/my-drama --limit 3 --authorize
-```
-配置改变后需重做生成前审查。charges.json先预留每次请求的报价，重试也计入；未知结果不释放，确认账单后通过 settle 记录实际金额及证据。价格快照30天后失效。该机制约束本地按已核实报价的提交额度，不能保证服务商价格变化、税费等外部账单。
+独立项目按[制作约定](skills/nc-drama/references/production.md#范围授权与重拍)记录用户已明确同意的镜头范围，工作台项目由本机服务核对提交许可。已有视频、在途任务和结果不明的请求都不得自动重发。优先复用已有素材。重拍须针对具体镜头、原片和本次方案另行取得明确授权。
 
 ### 修改与恢复
 
@@ -175,27 +170,24 @@ python skills/nc-drama/scripts/budget.py configure projects/my-drama --limit 3 -
 
 ## 模型与 API 配置边界
 
-每个项目的 provider.json 控制视频接口；project.json 控制成片、配音、字幕等参数。
+新项目默认 Grok 1.5 Lite、720p。独立项目可在初始化时指定模型，例如 `python skills/nc-drama/scripts/check.py init projects/my-seedance --model doubao-seedance-2-0-260128 --resolution 720p`。将对应的密钥放在环境变量或本机 `.env`，不要把值写进项目或版本库。
 
-| 配置 | 默认值 | 实际支持范围 |
-|---|---|---|
-| image_provider | builtin | 图片固定使用会话内置 GPT Image；其他值不启用图片 API |
-| 图片模型 / API 地址 / Key | 不在本地配置 | 内置工具没有可传入的模型名、接口地址或密钥参数；image_model、image_quality 旧字段不再生效 |
-| kind | grok | 使用 Grok 请求格式；其他服务须适配其请求体、响应路径和报价，不能只改模型名 |
-| model | grok-imagine-video-1.5-lite | 实际发送的视频模型名；改模型必须同时有已核实的报价 |
-| resolution | 720p | 实际发送的视频分辨率；仍受模型支持和报价表限制 |
-| submit_url | https://api.x.ai/v1/videos/generations | 可修改提交地址，但服务必须兼容现有请求格式 |
-| poll_url | https://api.x.ai/v1/videos/{task_id} | 可修改查询地址，保留任务 ID 占位符 |
-| api_key_env | XAI_API_KEY | 可修改密钥环境变量名；使用 Bearer 鉴权，不直接存 Key |
-| pricing | 内置价格快照 | 自定义模型/规格需填写核实后的报价；未知或过期报价阻止提交 |
+| 模型 | 模型 ID | 单条原片 | 分辨率 | 密钥 |
+|---|---|---|---|---|
+| Grok 1.5 Lite | `grok-imagine-video-1.5-lite` | 1–15 秒 | 480p、720p、1080p | `XAI_API_KEY` |
+| Grok 1.5 标准版 | `grok-imagine-video-1.5` | 1–15 秒 | 480p、720p、1080p | `XAI_API_KEY` |
+| Seedance 2.0 | `doubao-seedance-2-0-260128` | 4–15 秒 | 480p、720p、1080p | `ARK_API_KEY` |
+| Seedance 2.0 Fast | `doubao-seedance-2-0-fast-260128` | 4–15 秒 | 480p、720p | `ARK_API_KEY` |
 
-响应字段路径 task_id_path/status_path/video_url_path 与成功/失败状态列表也可配置，必须匹配服务返回格式。配置字段不代表任意供应商协议都能直接使用。
+工作台普通项目可随时在「项目设置 → GPT 与视频模型」保存模型和分辨率，下一次新提交使用新配置。正在提交或生成的任务按原服务商和原任务编号继续查询、下载，完成前请保留相应密钥。原剧本、素材、进度和审查记录保留。若有未拍的 3 秒镜头要改用 Seedance，须先延长原片至至少 4 秒，保留剪入窗口并重新审查。切换模型不会自动重拍或放宽预审，已确认的重试若规格变化须重新确认。
+
+引擎通过 `provider.json` 选择视频服务。请求格式、地址、任务状态和响应字段由对应的[视频适配器](skills/nc-drama/references/generation.md)处理。首帧和共享参考仍走内置 GPT Image。
 
 图片导入现在必须提供生成前 plan 的 fingerprint；已有本地素材也先 plan、核对素材符合当前设定，再带该版本导入。历史图片候选和任务记录不删除、不重写，仍可批准或恢复下载。
 
 ## 防止返工的制作门槛
 
-付费视频采用“制作约定 → 代表性连续样片 → 一次用户风格确认 → 每批1—3镜及相邻拼接验收 → 全片视听验收”。全局预算不代表重拍授权。workflow.py约束样片范围、一次性付费范围、分批推进、实际检查记录和切点覆盖；旧项目未接入时仍可查询/下载/本地预演，新提交会停止。
+独立项目的首拍采用“制作约定 → 代表性连续样片 → 一次用户风格确认 → 每批1—3镜及相邻拼接验收 → 全片视听验收”。首拍授权不涵盖重拍。workflow.py约束样片范围、一次性付费范围、分批推进、实际检查记录和切点覆盖；旧项目未接入时仍可查询/下载/本地预演，新提交会停止。
 
 - 相邻镜头说明时间/地点、人物与视线、动作/道具、视觉连接、声音连接和观众定位依据；转场特效不能替代连续性。
 - workflow.py assemble用现有候选真正拼接样片/序列；inspect绑定实际文件、素材、剪辑、图层和声音版本，不能用ASR/静帧/一句note批准。

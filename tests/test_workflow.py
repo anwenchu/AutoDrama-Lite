@@ -25,7 +25,6 @@ class WorkflowTest(unittest.TestCase):
         self.p = read(self.root / 'project.json')
         self.p.update(audio_mode='narration',story_mode='narrated')
         self.p['target_seconds'] = 2
-        self.p['budget'] = {'authorized': True, 'limit_usd': '10'}
         save(self.root / 'project.json', self.p)
         self.s = {'id': 'S001', 'beat_refs': ['B001'], 'seconds': 2,
                   'purpose': '揭示回家', 'visual': '夜间走廊', 'action': '灯亮起',
@@ -38,7 +37,7 @@ class WorkflowTest(unittest.TestCase):
         self.config = {'submit_url': 'https://api.test/jobs', 'poll_url': 'https://api.test/jobs/{task_id}',
                        'api_key_env': 'TEST_VIDEO_KEY', 'body': {'prompt': '$prompt'},
                        'task_id_path': 'id', 'status_path': 'status', 'video_url_path': 'video',
-                       'success_values': ['done'], 'failure_values': ['failed'], 'cost_upper_bound_usd': '.10'}
+                       'success_values': ['done'], 'failure_values': ['failed']}
         save(self.root / 'provider.json', self.config)
         self.review()
         import workflow
@@ -47,7 +46,7 @@ class WorkflowTest(unittest.TestCase):
                      'dramatic_engine':'darkness to light','review_route':'synthetic offline fixture',
                      'must_have':['light'],'forbidden':['real network']},
             'pilot_shots':['S001'],'pilot_reason':'single-shot fixture','batches':[],'handoffs':[]})
-        workflow.authorize(self.root,self.p,self.data,['S001'],'.10','offline explicit first-request fixture')
+        workflow.authorize(self.root,self.p,self.data,['S001'],'offline explicit first-request fixture')
         self.review()  # Bind stage reviews to the configured fixture production plan.
 
     def tearDown(self):
@@ -61,7 +60,7 @@ class WorkflowTest(unittest.TestCase):
         w=workflow.state(self.root)
         if w.get('plan') and not read(self.root/'tasks.json')['takes']:
             workflow.configure(self.root,self.p,self.data,w['plan'])
-            workflow.authorize(self.root,self.p,self.data,['S001'],'.10','updated synthetic offline fixture scope')
+            workflow.authorize(self.root,self.p,self.data,['S001'],'updated synthetic offline fixture scope')
 
     def cli(self, *args):
         if args[0]=='approve':

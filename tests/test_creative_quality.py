@@ -36,7 +36,7 @@ class CreativeQuality(unittest.TestCase):
             'checks':{k:{'status':'pass','evidence':[{'ref':'B001' if stage=='script' else 'S001',
             'observation':'测试引用绑定与失效机制，不主张实际观众反馈'}]} for k in quality.CRITERIA[stage]},'findings':[]}
 
-    def test_new_gate_blocks_network_and_budget_reservation(self):
+    def test_new_gate_blocks_network(self):
         from unittest.mock import patch
         import sys, video
         quality.enable(self.root,self.p)
@@ -55,7 +55,7 @@ class CreativeQuality(unittest.TestCase):
             review.record(self.root,self.p,self.data,stage,'pass','offline current-input fixture',[])
         review.record(self.root,self.p,self.data,'art','pass','offline art fixture',[])
         review.record(self.root,self.p,self.data,'preflight','pass','offline complete gate fixture',[])
-        workflow.authorize(self.root,self.p,self.data,['S001'],'.10','synthetic offline authorization')
+        workflow.authorize(self.root,self.p,self.data,['S001'],'synthetic offline authorization')
         with patch.dict('os.environ',{'TEST_VIDEO_KEY':'fake'}), patch.object(video,'request',return_value={'id':'mock-remote'}) as request, patch.object(sys,'argv',['video.py','submit',str(self.root),'S001']):
             video.main()
         self.assertEqual(request.call_count,1)
@@ -120,7 +120,7 @@ class CreativeQuality(unittest.TestCase):
             review.record(self.root,self.p,self.data,stage,'pass','offline fixture',[])
         review.record(self.root,self.p,self.data,'art','pass','offline fixture',[])
         review.record(self.root,self.p,self.data,'preflight','pass','offline fixture',[])
-        workflow.authorize(self.root,self.p,self.data,['S001'],'.10','offline authorization fixture')
+        workflow.authorize(self.root,self.p,self.data,['S001'],'offline authorization fixture')
         with patch.dict('os.environ',{'TEST_VIDEO_KEY':'fake'}), patch.object(video,'request',return_value={'id':'mock-remote'}) as request, patch.object(sys,'argv',['video.py','submit',str(self.root),'S001']):
             video.main()
         submitted=request.call_args.args[2]

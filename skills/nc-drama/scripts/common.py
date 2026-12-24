@@ -92,7 +92,7 @@ def managed_database(root):
     return None
 
 
-def load_key_file(root):
+def load_key_file(root, config=None):
     """Load only the provider's key: process environment > project .env > cwd .env.
 
     Plain KEY=value only; optional matching quotes. Never execute or expand values.
@@ -101,7 +101,8 @@ def load_key_file(root):
     # key in project files here would undo that boundary for art and previews.
     if os.environ.get('VIDEO_FLOW_MANAGED_ENGINE') == '1' or managed_database(root) is not None:
         return
-    config = read(root / 'provider.json')
+    if config is None:
+        config = read(root / 'provider.json')
     name = config.get('api_key_env', 'XAI_API_KEY')
     if os.environ.get(name):
         return
@@ -151,6 +152,10 @@ def inputs(root, project, s):
     from quality import MARKER
     if project.get('creative_version') == 2:
         payload['creative_version'] = 2
+    if project.get('shot_design') == 1:
+        payload['shot_design'] = 1
+    if project.get('continuous_takes') == 1:
+        payload['continuous_takes'] = 1
     if MARKER in s.get('prompt', ''):
         payload['prompt_transport'] = 'authored-only-v1'
     return digest(payload)

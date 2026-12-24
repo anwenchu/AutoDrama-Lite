@@ -21,7 +21,7 @@ class ScopedArtTest(unittest.TestCase):
         save(self.root/'shots.json',self.data)
         save(self.root/'assets.json',{'items':[{'id':'FUTURE','kind':'prop','description':'future not generated','prompt':'not generated','references':[],'candidates':[],'selected':None}]})
         review.record(self.root,self.p,self.data,'director','pass','synthetic director check after frame binding',[])
-        workflow.authorize(self.root,self.p,self.data,['S001','S002','S003','S004'],'.40','synthetic existing explicit initial scope')
+        workflow.authorize(self.root,self.p,self.data,['S001','S002','S003','S004'],'synthetic existing explicit initial scope')
 
     def scoped(self):
         review.record(self.root,self.p,self.data,'art','pass','synthetic two-frame review, not future art',[],shot_ids=['S001','S002'])
@@ -55,16 +55,19 @@ class ScopedArtTest(unittest.TestCase):
         self.assertEqual(review.scoped_status(self.root,self.p,self.data,'art',['S001','S002']),'stale')
         with self.assertRaises(ValueError):preflight(self.root,self.p,self.data,shot_ids=['S001'])
 
-    def test_scope_review_preserves_budget_grants_and_task_ledger(self):
+    def test_scope_review_preserves_grants_and_tasks(self):
         self.prepare();before=read(self.root/'workflow.json')['grants'];self.scoped()
         self.assertEqual(read(self.root/'workflow.json')['grants'],before)
         self.assertEqual(read(self.root/'tasks.json')['takes'],[])
         self.assertFalse((self.root/'charges.json').exists())
 
-    def test_scoped_preflight_does_not_bypass_disabled_paid_budget(self):
-        self.prepare();self.p['budget']['authorized']=False;save(self.root/'project.json',self.p);self.scoped()
+    def test_scoped_preflight_does_not_bypass_missing_authorization(self):
+        self.prepare();self.scoped()
+        state = read(self.root/'workflow.json')
+        state['grants'] = []
+        save(self.root/'workflow.json',state)
         with patch.dict('os.environ',{'TEST_VIDEO_KEY':'fake'}),patch.object(video,'request') as request,patch.object(sys,'argv',['video.py','submit',str(self.root),'S001']):
-            with self.assertRaisesRegex(ValueError,'付费授权'):video.main()
+            with self.assertRaisesRegex(ValueError,'范围授权'):video.main()
         request.assert_not_called();self.assertFalse((self.root/'charges.json').exists())
 
     @unittest.skipUnless(os.environ.get('FFMPEG_BIN') and os.environ.get('FFPROBE_BIN'),'real FFmpeg required')

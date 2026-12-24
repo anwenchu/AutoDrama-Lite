@@ -21,7 +21,7 @@ class AutoPreviewTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ,{'FFMPEG_BIN':FF,'FFPROBE_BIN':FP}):
             root=Path(temp)/'film';check.init(root,creative_policy=None)
             p=read(root/'project.json');p.update(width=160,height=284,target_seconds=3,audio_mode='native')
-            configure(root,p,1,'用户授权自动模式')
+            configure(root,p,'用户授权自动模式')
             video=root/'videos'/'candidate.mp4';frame=root/'assets'/'frame.png'
             run([FF,'-v','error','-y','-f','lavfi','-i','color=red:s=160x284:r=24:d=0.5','-c:v','libx264','-pix_fmt','yuv420p',str(video)])
             run([FF,'-v','error','-y','-f','lavfi','-i','color=blue:s=160x284','-frames:v','1',str(frame)])

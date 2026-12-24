@@ -14,6 +14,15 @@
     "creative_rehearsal_v2",
     "source_cut_v1",
     "film_review_v1",
-    "dynamic_duration_v1"
+    "dynamic_duration_v1",
+    "scene_craft_v1",
+    "music_cues_v1",
+    "sound_bridges_v1",
+    "shot_design_v1",
+    "dialogue_edit_v1",
+    "source_cut_v2",
+    "scene_direction_v1",
+    "studio_direction_v1",
+    "seedance_v1"
   ]
 }

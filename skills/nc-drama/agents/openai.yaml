@@ -1,4 +1,4 @@
 interface:
-  display_name: "短剧制作总控"
-  short_description: "协调短剧专业技能，读取阶段进度、阻塞和预算，继续任务与交接"
-  default_prompt: "使用 $nc-drama，查看当前短剧的实际进度、阻塞原因和下一步。"
+  display_name: "短剧总导演"
+  short_description: "首图前把整集人物选择、表演、光色、声音与剪点定在同一份预剪里"
+  default_prompt: "使用 $nc-drama，从结尾反推全片，先定人物、空间、声线和节奏，把拍法交给每一段。"

@@ -4,7 +4,6 @@ import json
 import os
 from common import load, read, local, file_hash, inputs, verification
 from review import stage_status, latest_final
-from budget import used
 from auto_flow import enabled as auto_enabled
 
 
@@ -102,8 +101,6 @@ def progress(root,p,data):
     if any(b['state'] in ('submitting','submission_unknown') for b in blocked):
         next_action='先核查提交结果不明的任务，用已确认远端 ID 恢复，禁止重复付费提交'
     config=read(root/'provider.json')
-    budget_policy = ({'mode':'confirmed_retake','authorized':False,'requires_confirmation':True,'limit_usd':p['auto_flow']['retake_budget_usd']}
-                     if auto else p.get('budget',{'authorized':False,'limit_usd':'0'}))
     return {'project':p.get('title',root.name),'shots':n,'stages':[
         {'name':'剧本','artifact':'草稿已核对' if script_current else '未完成/已变化','review':reviews['script']},
         {'name':'美术','artifact':f'批准 {good_art}/{len(assets)}；已绑定首帧 {good_frames}/{n}','review':reviews['art']},
@@ -114,7 +111,6 @@ def progress(root,p,data):
         {'name':'生成前审查','artifact':'当前输入版本','review':reviews['preflight']},
         {'name':'视频','artifact':f'有效已下载 {available}/{n}；已批准选片 {selected_count}/{n}；任务 {len(tasks)}','review':'逐镜检查'},
         {'name':'交付','artifact':export_status+f'；技术预演 {len(preview_files)} 份','review':reviews['post']}],
-        'budget':{'policy':budget_policy,'reserved_or_settled_usd':str(used(root,retakes_only=auto))},
         'api_key_in_current_process':bool(os.environ.get(config.get('api_key_env','XAI_API_KEY'))),
         'delivery':delivery,'production':production, 'creative':creative, 'task_problems':blocked,'next_action':next_action}
 
@@ -127,7 +123,7 @@ def main():
     lines=[f"项目：{state['project']}",'','| 环节 | 产物 | 审查状态 |','|---|---|---|']
     labels={'pending':'待审查','stale':'已过期','pass':'通过','fail':'未通过'}
     for row in state['stages']:lines.append(f"| {row['name']} | {row['artifact']} | {labels.get(row['review'],row['review'])} |")
-    lines+=['', '创作门槛：'+json.dumps(state['creative'],ensure_ascii=False),f"费用：{state['budget']}",f"当前进程 API 密钥：{'已设置（未验证权限）' if state['api_key_in_current_process'] else '未设置'}",
+    lines+=['', '创作门槛：'+json.dumps(state['creative'],ensure_ascii=False),f"当前进程 API 密钥：{'已设置（未验证权限）' if state['api_key_in_current_process'] else '未设置'}",
             f"下一步：{state['next_action']}"]
     if state['task_problems']:lines.append('异常任务：'+json.dumps(state['task_problems'],ensure_ascii=False))
     text='\n'.join(lines)+'\n';print(text)

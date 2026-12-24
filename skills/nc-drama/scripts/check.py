@@ -5,7 +5,21 @@ import re
 from common import read, save, load, file_hash, local, fingerprint, lock
 
 
-def init(root, creative_policy="enterprise-v1"):
+def video_config(model=None, resolution="720p"):
+    import grok, seedance
+    model = model or grok.DEFAULT['model']
+    if model in seedance.MODELS:
+        config = dict(seedance.DEFAULT, model=model, resolution=resolution)
+        seedance.validate_model(config)
+    elif model in ('grok-imagine-video-1.5-lite', 'grok-imagine-video-1.5') and resolution in ('480p', '720p', '1080p'):
+        config = dict(grok.DEFAULT, model=model, resolution=resolution)
+    else:
+        raise ValueError('不支持的视频模型或分辨率')
+    return config
+
+
+def init(root, creative_policy="enterprise-v1", *, model=None, resolution="720p"):
+    config = video_config(model, resolution)
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     if any(root.iterdir()):
@@ -18,18 +32,15 @@ def init(root, creative_policy="enterprise-v1"):
          'tts': {'voice': 'zh-CN-XiaoxiaoNeural', 'rate': '+0%', 'lead_seconds': .2, 'tail_seconds': .3},
          'subtitles': {'font': 'PingFang SC', 'font_size': 38, 'max_chars': 16, 'burn': True},
          'bgm': None,
-         'budget': {'authorized': False, 'limit_usd': '0'},
          'review_policy': 'staged', 'creative_policy': creative_policy,
-         **({'creative_version': 2, 'film_review': 1} if creative_policy == 'enterprise-v1' else {}),
-         'budget_note': '未授权付费生成；先完成创作与提示词'})
+         **({'creative_version': 2, 'film_review': 1, 'shot_design': 1, 'dialogue_edit': 1, 'continuous_takes': 1, 'scene_direction': 1, 'studio_direction': 1, 'art_brief': 2} if creative_policy == 'enterprise-v1' else {})})
     (root / 'source.md').write_text('# 原始故事\n', encoding='utf-8')
     (root / 'script.md').write_text('# 剧本\n\n请编写有 B001 等节拍编号的剧本。\n', encoding='utf-8')
     save(root / 'shots.json', {'schema_version': 1, 'script_sha256': '', 'required_beats': [], 'shots': []})
     save(root / 'tasks.json', {'takes': []})
     save(root / 'reviews.json', {'fingerprint': '', 'preflight': 'pending', 'findings': []})
     save(root / 'workflow.json', {'version': 1, 'plan': None, 'grants': [], 'cuts': [], 'reviews': [], 'history': []})
-    from grok import DEFAULT
-    save(root / 'provider.json', DEFAULT)
+    save(root / 'provider.json', config)
     save(root / 'assets.json', {'items': []})
 
 
@@ -86,6 +97,8 @@ def validate(root, p, data):
             duration = retained_seconds(p, s)
             validate_schedule(s, duration)
             validate_graphics(s, duration)
+            from timing import picture_events
+            picture_events(s, p['fps'])
         except (ValueError, KeyError, TypeError) as e:
             errors.append(sid + ' 后期数据错误：' + str(e))
         if not re.fullmatch(r'[A-Za-z0-9_-]+', sid) or sid in ids:
@@ -212,9 +225,11 @@ def main():
     a = argparse.ArgumentParser(description=__doc__)
     a.add_argument('command', choices=['init', 'validate', 'fingerprint', 'source-hash', 'export'])
     a.add_argument('project')
+    a.add_argument('--model', help='初始化时选择 Grok 或 Seedance 模型 ID')
+    a.add_argument('--resolution', default='720p', help='初始化视频分辨率')
     args = a.parse_args()
     if args.command == 'init':
-        init(args.project)
+        init(args.project, model=args.model, resolution=args.resolution)
         print('项目已初始化；下一步编写 script.md 和 shots.json')
         return
     root, p, data = load(args.project)

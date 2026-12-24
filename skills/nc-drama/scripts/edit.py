@@ -6,12 +6,13 @@ import re
 from pathlib import Path
 import shutil
 import tempfile
-from common import (read, save, load, inputs, preflight, lock, local, probe,
+from common import (read, save, load, inputs, managed_database, preflight, lock, local, probe,
                     file_hash, binary, run, stamp, audio_duration)
 from speech import checked_speech, read_words
-from timing import voice_segments, timeline_errors, shot_frames, sync_timeline, validate_api_timeline
+from timing import voice_segments, timeline_errors, shot_frames, sync_timeline, validate_api_timeline, picture_events
 from graphics import compile_graphics
 import source_cut
+import music
 
 
 def frame_count(path):
@@ -85,7 +86,7 @@ def render_selection(root, p, data, sequence, preview_job_id):
     project = deepcopy(p)
     project['target_seconds'] = sync_timeline(subset)
     return render(root, project, subset, preview=True, preflight_shots=ids,
-                  preview_job_id=preview_job_id, selection=picks)
+                  preview_job_id=preview_job_id, selection=picks, full_board=data['shots'])
 
 
 def _mix_selection(selection, clips, mix):
@@ -104,7 +105,7 @@ def _mix_selection(selection, clips, mix):
 
 
 def render(root, p, data, preview=False, burn=True, preflight_shots=None, preview_job_id=None, decisions=None,
-           *, selection=None):
+           *, selection=None, full_board=None):
     if selection is not None and (not preview or not preview_job_id or list(selection) != preflight_shots):
         raise ValueError('选段仅限指定镜头的本地预览')
     if decisions is not None and (not preview or preflight_shots is not None):
@@ -125,6 +126,42 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
     input_snapshot = None if auto_preview else post_inputs(root,p,data)
     tasks = read(root / 'tasks.json')['takes']
     plan = source_cut.plan(root,p,data,tasks,decisions) if decisions is not None else None
+    callbacks = source_cut.callback_snapshot(root, p, data)
+    ff = binary('ffmpeg')
+    fps = p['fps']
+    shots = data['shots']
+    cached = {}
+    adjusted = {}
+    if (auto_preview and not plan and preflight_shots is None and p.get('api_seconds')
+            and p.get('continuous_takes') == 1 and p['audio_mode'] == 'native' and len(shots) > 1):
+        # Resolve precisely the sources the normal preview would use, once.
+        counts = [shot_frames(s, fps) for s in shots]
+        for s, count in zip(shots, counts):
+            cached[s['id']] = preview_source(root, tasks, s['id'], None, s.get('edit', {}).get('in', 0),
+                                             count/fps, ff, require_full=True)
+        if all(c[0] for c in cached.values()):
+            from dialogue_edit import balance
+            sources = [(path, meta) for _, path, meta, _ in cached.values()]
+            fitted = balance(ff, shots, sources, counts, fps, round(p['target_seconds']*fps))
+            if fitted != counts:
+                adjusted = {s['id']: n for s, n in zip(shots, fitted)}
+    if selection is not None and not full_board and ('cues' in (p.get('bgm') or {}) or
+            any('bridge_seconds' in c for shot in data['shots'] for c in shot.get('sfx', []))):
+        raise ValueError('局部声音需按完整分镜定位')
+    if plan is not None:
+        score = {k: plan[k] for k in ('music_plan','bridge_plan') if k in plan}
+    else:
+        def sound(lengths):
+            board = full_board or shots
+            timing = (dict(shot=s['id'], frame_count=lengths.get(s['id'], shot_frames(s, fps))) for s in board)
+            return music.sound_plan(root, p, board, timing, selection)
+        try:
+            score = sound(adjusted)
+        except ValueError:
+            if not adjusted:
+                raise
+            adjusted = {}  # Keep an authored cue if it would fall off the new edit.
+            score = sound(adjusted)
     if not preview:
         for s in data['shots']:
             t = next((t for t in tasks if t['id'] == s.get('selected_take')), None)
@@ -137,11 +174,20 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
     out = root / 'outputs' / (tag + '.mp4')
     if out.parent.resolve() != root.resolve() / 'outputs':
         raise ValueError('输出目录异常')
-    for item in (out, out.with_suffix('.json'), out.with_suffix('.part.mp4'), out.with_suffix('.json.tmp')):
+    for item in (out, out.with_suffix('.json'), out.with_suffix('.part.mp4'), out.with_suffix('.json.tmp'),
+                 out.with_suffix('.ass'), out.with_suffix('.srt')):
         if item.exists() or item.is_symlink():
             raise ValueError('该剪辑任务已有输出，禁止覆盖')
-    ff = binary('ffmpeg')
-    w, h, fps = p['width'], p['height'], p['fps']
+    w, h = p['width'], p['height']
+    # A workbench created at 720p may switch its video model after the pilot.
+    # Keep its source fingerprint and custom output sizes intact.
+    display = p
+    if (managed_database(root) and (w, h) in ((1280, 720), (720, 1280), (720, 720))
+            and (root/'provider.json').is_file() and read(root/'provider.json').get('resolution')=='1080p'):
+        w, h = w*3//2, h*3//2
+        options = dict(p.get('subtitles') or {})
+        options['font_size'] = round(options.get('font_size', 38)*1.5)
+        display = dict(p, width=w, height=h, subtitles=options)
     narration = p['audio_mode'] == 'narration'
     with tempfile.TemporaryDirectory(prefix='edit-', dir=root) as temp:
         temp = Path(temp)
@@ -154,7 +200,7 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
                          or sum(item['id'] == t['id'] for item in tasks) != 1):
                 raise ValueError(s['id'] + ' 指定原片缺失、不唯一或摘要已变化')
             start = float(s.get('edit', {}).get('in', 0))
-            frames = shot_frames(s, fps)
+            frames = adjusted.get(s['id'], shot_frames(s, fps))
             decision = plan['clips'][i] if plan else None
             if decision:
                 start, frames = decision['in'], decision['frame_count']
@@ -167,7 +213,7 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
                 required = decision['take'] if decision else (s.get('selected_take') if explicit else None)
                 if explicit and not required:
                     raise ValueError(s['id'] + ' 缺少明确指定的候选')
-                t, source, candidate_meta, failures = preview_source(
+                t, source, candidate_meta, failures = cached.get(s['id']) or preview_source(
                     root, tasks, s['id'], required, start, duration, ff,
                     require_full=bool(pick) or p.get('api_seconds') is not None)
                 valid = bool(t)
@@ -243,6 +289,8 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
                     command += ['-f', 'lavfi', '-i', f'color=c=0x24281f:s={w}x{h}:r={fps}:d={duration}']
             filters = []
             next_input = 1
+            dialogue_edit = {}
+            audio_start = (decision or {}).get('audio_in', start)
             if narration and s.get('narration'):
                 speech = checked_speech(root, p, s, require_fit=False)
                 segments = voice_segments(p, s, read_words(root, speech), speech['duration'], duration)
@@ -260,13 +308,35 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
                 filters.append(''.join(labels) + f'amix=inputs={len(labels)}:duration=longest:normalize=0[voice]')
                 next_input = 2
             elif native_audio:
-                filters.append(f'[0:a]apad,atrim=duration={duration}[voice]')
+                track = 0
+                if audio_start != start:
+                    # Split edit for voice-over on a cutaway, same verified source.
+                    command += ['-ss', str(audio_start), '-i', str(source)]
+                    track, next_input = 1, 2
+                if p.get('dialogue_edit') == 1 and not video_padding:
+                    from dialogue_edit import analyse
+                    dialogue_edit = analyse(ff, source, audio_start, duration, s.get('dialogue'),
+                                            (decision or {}).get('lines'))
+                gain = dialogue_edit.get('gain_db', 0)
+                adjust = f'volume={gain}dB,' if gain else ''
+                # A local pickup can replace one bad interval without muting
+                # the rest of the native take or asking the provider for a retake.
+                for cue in s.get('sfx', []):
+                    if 'replace_seconds' in cue and 'bridge_seconds' not in cue:
+                        a = float(cue['at'])
+                        b = a + float(cue['replace_seconds'])
+                        if not 0 <= a < b <= duration + 1e-6:
+                            raise ValueError(s['id'] + ' 替换声音区间超出剪入时长')
+                        adjust += f"volume=0:enable='between(t,{a},{b})',"
+                filters.append(f'[{track}:a]{adjust}apad,atrim=duration={duration}[voice]')
             else:
                 command += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']
                 filters.append(f'[1:a]atrim=duration={duration}[voice]')
                 next_input = 2
             audio_labels = ['[voice]']
             for j, cue in enumerate(s.get('sfx', [])):
+                if 'bridge_seconds' in cue:
+                    continue  # Mixed once on the assembled timeline.
                 at = float(cue['at'])
                 gain = float(cue.get('gain', .6))
                 if not 0 <= at < duration or not 0 <= gain <= 2:
@@ -278,17 +348,34 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
             filters.append(''.join(audio_labels) + f'amix=inputs={len(audio_labels)}:duration=first:normalize=0,alimiter=limit=0.95[aout]')
             dest = temp / f'{i:04d}.mkv'
             vf = f'scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}'
+            if valid and display is not p and w!=h:
+                # Drop the provider's eight codec-alignment rows/columns before
+                # fitting other aspect ratios. Never stretch the actor's face.
+                pw, ph = (1920,1088) if w>h else (1088,1920)
+                match = f'eq(iw,{pw})*eq(ih,{ph})'
+                vf = f"crop='if({match},{w},iw)':'if({match},{h},ih)'," + vf
             if video_padding:
                 vf += f',tpad=stop_mode=clone:stop_duration={video_padding}'
+            # An intentional freeze is a picture edit on a complete source.
+            # It cannot replace missing footage or change the sound or cut length.
+            picture = picture_events(s, fps, start=start, frames=frames) if valid and not video_padding else {}
+            if 'freeze_at' in picture:
+                count = picture['freeze_at'] + 1
+                vf += f',trim=end_frame={count},tpad=stop_mode=clone:stop={frames-count}'
             if placeholder_kind in ('first_frame', 'missing'):
                 if not re.fullmatch(r'[A-Za-z0-9_-]+', s['id']):
                     raise ValueError('镜头 ID 不合法，不能绘制缺失提示')
                 label = '视频缺失' if placeholder_kind == 'first_frame' else '素材缺失'
                 preview_issues.append(label)
                 vf += f",drawtext=font='PingFang SC':text='{s['id']}  {label}':fontcolor=white:box=1:boxcolor=black@0.6:fontsize={max(14,w//24)}:x=(w-text_w)/2:y=(h-text_h)/2"
-            graphics_path = compile_graphics(p, s, temp / f'graphics-{i:04d}.ass', duration)
+            display_shot = s
+            if decision and 'title' in decision:
+                display_shot = dict(s, edit=dict(s.get('edit', {}), title=decision['title']))
+            graphics_path = compile_graphics(display, display_shot, temp / f'graphics-{i:04d}.ass', duration)
             if graphics_path:
                 vf += ',ass=' + graphics_path.name
+            if 'black_at' in picture:
+                vf += f",drawbox=color=black:t=fill:enable='gte(n,{picture['black_at']})'"
             command += ['-filter_complex', ';'.join(filters), '-map', '0:v:0', '-map', '[aout]',
                         '-t', str(duration), '-vf', vf,
                         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast',
@@ -305,6 +392,10 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
                              'in': start if valid else 0, 'duration': duration, 'placeholder': not valid,
                              'placeholder_kind': placeholder_kind, 'issues': preview_issues,
                              'review': 'uninspected' if auto_preview else None,
+                             **({'picture_frames':picture} if picture else {}),
+                             **({'audio_in':audio_start} if audio_start != start else {}),
+                             **({'title':display_shot['edit']['title']} if display_shot.get('edit', {}).get('title') else {}),
+                             **({'dialogue_edit':dialogue_edit} if dialogue_edit else {}),
                              **({'decision': {k:decision[k] for k in ('keep','reason','lines') if k in decision}}
                                 if decision else {})})
         listing = temp / 'concat.txt'
@@ -322,31 +413,48 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
             run([ff, '-v', 'error', '-nostdin', '-y', '-i', str(joined), '-i', str(mix),
                  '-map', '0:v', *audio, '-c:v', 'copy', '-c:a', 'aac', '-t', str(total), str(mixed)])
             joined = mixed
-        if p.get('bgm'):
-            bgm = p['bgm']
-            gain = float(bgm.get('gain', .12))
-            if not 0 <= gain <= 1:
-                raise ValueError('BGM gain 需为 0–1')
+        bgm = p.get('bgm')
+        bridges = score.get('bridge_plan', [])
+        if bgm or bridges:
             mixed = temp / 'bgm.mp4'
-            # Compression follows the actual main soundtrack; speech/SFX lower the background music.
-            graph = (f'[1:a]volume={gain},atrim=duration={total},asetpts=PTS-STARTPTS[music];'
-                     '[0:a]asplit=2[main][control];'
-                     '[music][control]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=250[duck];'
-                     '[main][duck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]')
-            run([ff, '-v', 'error', '-nostdin', '-y', '-i', str(joined), '-stream_loop', '-1',
-                 '-i', str(local(root, bgm['file'])), '-filter_complex', graph,
+            sources = []
+            graph, main = music.bridge_graph(bridges, 2 if bgm else 1)
+            if bgm:
+                gain = float(bgm.get('gain', .12))
+                if not 0 <= gain <= 1:
+                    raise ValueError('BGM gain 需为 0–1')
+                if 'music_plan' in score:
+                    graph += music.graph(score['music_plan'], total, gain)
+                else:
+                    sources += ['-stream_loop', '-1']
+                    graph += f'[1:a]volume={gain},atrim=duration={total},asetpts=PTS-STARTPTS[music];'
+                sources += ['-i', str(local(root, bgm['file']))]
+                if p.get('studio_direction') == 1 and p['audio_mode'] == 'native':
+                    windows = music.speech_windows(data['shots'], manifest)
+                    graph += music.duck(windows)
+                    main += '[duck]amix=inputs=2:duration=first:normalize=0,'
+                else:
+                    graph += (main + 'asplit=2[main][control];'
+                              '[music][control]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=250[duck];')
+                    main = '[main][duck]amix=inputs=2:duration=first:normalize=0,'
+            for part in bridges:
+                sources += ['-i', str(local(root, part['file']))]
+            latency = ':latency=1' if score else ''
+            graph += main + f'alimiter=limit=0.95{latency}[aout]'
+            run([ff, '-v', 'error', '-nostdin', '-y', '-i', str(joined), *sources, '-filter_complex', graph,
                  '-map', '0:v', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-t', str(total), str(mixed)])
             joined = mixed
         subtitle_state = 'not_generated'
-        if narration:
+        if narration or (p['audio_mode']=='native' and any(s.get('dialogue') for s in data['shots'])):
             from captions import make_subtitles
-            ass, srt = make_subtitles(root, p, data['shots'], manifest, out.with_suffix(''))
-            subtitle_state = 'sidecar_ass_srt'
-            if burn and p.get('subtitles', {}).get('burn', True):
+            ass, srt = make_subtitles(root, display, data['shots'], manifest, out.with_suffix(''))
+            if ass is not None:
+                subtitle_state = 'sidecar_ass_srt'
+            if ass is not None and burn and p.get('subtitles', {}).get('burn', True):
                 shutil.copyfile(ass, temp / 'captions.ass')
                 rendered = temp / 'subtitled.mp4'
                 run([ff, '-v', 'error', '-nostdin', '-y', '-i', str(joined), '-vf', 'ass=captions.ass',
-                     '-c:v', 'libx264', '-preset', 'fast', '-pix_fmt', 'yuv420p', '-c:a', 'copy',
+                     '-c:v', 'libx264', '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p', '-c:a', 'copy',
                      '-movflags', '+faststart', str(rendered)], cwd=temp)
                 joined = rendered
                 subtitle_state = 'burned_ass_and_sidecars'
@@ -357,10 +465,11 @@ def render(root, p, data, preview=False, burn=True, preflight_shots=None, previe
         if actual_total != sum(clip['frame_count'] for clip in manifest):
             raise ValueError('输出帧数与剪辑清单不一致')
         pending.replace(out)
-    save(out.with_suffix('.json'), {'preview': preview, 'clips': manifest, 'timeline_duration': total,
-         'manifest_version': 2, 'preview_job_id': preview_job_id, 'fps': fps,
+    save(out.with_suffix('.json'), {**callbacks, **score, 'preview': preview, 'clips': manifest, 'timeline_duration': total,
+         'score_status': music.score_status(p, score), 'manifest_version': 2, 'preview_job_id': preview_job_id, 'fps': fps,
          'frame_count': actual_total, 'output_sha256': file_hash(out),
          'duration': probe(out)['duration'], 'qc': 'pending', 'subtitles': subtitle_state,
+         **({'cut_version':decisions['version']} if decisions else {'cut_version':2} if adjusted else {}),
          'cut_mode': 'source_decisions' if plan else ('rough' if auto_preview else 'sequence' if preview else 'final'),
          'cut_decisions_sha256': plan['cut_decisions_sha256'] if plan else None,
          'inputs_fingerprint': input_snapshot})

@@ -1,4 +1,4 @@
 interface:
-  display_name: "短剧审查"
-  short_description: "审查短剧剧本、美术、分镜提示词、实际视频及成片，输出带证据和严重级别的问题记录；不以自评标签代替检查。"
-  default_prompt: "使用 $nc-drama-review，完成当前短剧项目中属于你的专业环节，并报告产物、问题和下一步。"
+  display_name: "短剧叙事编辑"
+  short_description: "从观众第一次知道事实的时刻判断信息取舍，按原有任务范围复核"
+  default_prompt: "使用 $nc-drama-review，保住人物选择和有意留白，在本轮范围只处理伤及观看的问题。"

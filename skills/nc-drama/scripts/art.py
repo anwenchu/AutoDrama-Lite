@@ -1,4 +1,4 @@
-"""Art library: plan GPT Image assets, import, review and bind; Grok is video-only."""
+"""Art library: plan GPT Image assets, import, review and bind."""
 import argparse
 import hashlib
 import json
@@ -14,6 +14,73 @@ def item_for(root, aid):
     return next(a for a in read(root / 'assets.json')['items'] if a['id'] == aid)
 
 
+def image_ratio(p, item):
+    human = item.get('kind') in ('character', 'portrait') and p.get('studio_direction') == 1
+    return item.get('ratio', '2:3' if human else p['ratio'])
+
+
+def frame_prompt(p, item):
+    # The prompt is part of the asset fingerprint. Preserve prior projects verbatim.
+    if p.get('studio_direction') == 1 and p.get('shot_design') == 1 and item.get('kind') != 'prop':
+        if p.get('art_brief') == 2:
+            brief = {
+                'character': '写实真人单人全身定妆，头脚完整，脸和穿戴清楚。',
+                'portrait': '本人头肩近照，保留五官比例、发际和衣领。',
+                'location': '无人实景，按指定机位呈现空间和光线。',
+                'frame': '只画本镜起幅，保留指定人物与物件，画外人不入镜。',
+            }.get(item['kind'], '')
+            return brief + '单幅，不叠字幕或水印。\n' + item['prompt']
+        brief = {
+            'character': '单人全身定妆，头到鞋完整，平视，重心自然落在一条腿上。看清衣料垂坠、袖口和随身物佩戴侧。素色背景，柔和侧光。',
+            'portrait': '同一个人，头肩近照，保留发际线、耳廓、眼睑差异、唇形和衣领。视线落在镜头旁，松下颌，表情未起。素色背景，柔和侧光，保留肤质。',
+            'location': '无人实景。站在指定机位看，近物构成遮挡，中景给演员留通路，远处保留辨认方向的地标。窗光落在行动处，控制背景亮斑。',
+            'frame': '只画本镜起幅，取动作开始前这一刻。沿用指定人物、物件与实际光向。以本镜景别裁取空间，画外人不入镜，保留前景遮挡。让焦点比背景更易辨认。',
+        }.get(item['kind'], '')
+        return brief + '只出一幅，不拼图，不叠字幕或水印。\n' + item['prompt']
+    if p.get('continuous_takes') == 1 and p.get('shot_design') == 1 and item.get('kind') != 'prop':
+        briefs = {
+            'character': '单人定妆，自然皮肤和发际线，脸型、衣领、配饰与持物方式清晰，素净背景。',
+            'location': '无人场景母图，交代空间纵深、出入口、主光方向和道具相对位置。',
+            'frame': '只画本镜起幅。画外人不入镜。按场景参考保持门窗、光向和陈设，按人物参考保持脸、衣饰和道具。'
+                     '只画指定入镜者，让关键部位清晰，视线和动作方向留空间。',
+        }
+        return briefs.get(item.get('kind'), '') + '不做拼图，不叠字幕。\n' + item['prompt']
+    if p.get('shot_design') != 1 or item.get('kind') != 'frame':
+        return item['prompt']
+    return ('只画本镜起幅。参考图只取指定人物或物件，画外人不入镜，背景和反光中不复制演员。'
+            '保留剧情需要的实物标识，画面不叠字幕、对白框或水印。\n' + item['prompt'])
+
+
+def image_prompt(root, p, item):
+    """Label the actual attachments in their transmitted order for a new setup."""
+    prompt = frame_prompt(p, item)
+    if p.get('continuous_takes') == 1 and item.get('references'):
+        uses = {'location': '沿用空间、光线和物件位置', 'character': '沿用人物脸和服装',
+                'prop': '沿用物件外形和尺寸', 'frame': '沿用上镜已经建立的状态'}
+        uses['portrait'] = '同一人的近脸与发型'
+        actors = {c['id']:c.get('name', c['id']) for c in p.get('characters', [])}
+        anchors = []
+        for n, aid in enumerate(item['references'], 1):
+            ref = item_for(root, aid)
+            label = uses[ref['kind']]
+            if p.get('studio_direction') == 1:
+                owner = (ref.get('references') or [''])[0]
+                if ref['kind'] == 'portrait' or (ref['kind'] == 'prop' and owner and aid in (owner+'_FACE',owner+'_PROFILE')):
+                    label = f"{actors.get(owner,owner)}的近脸，沿用五官、发型和衣领"
+                elif ref['kind'] == 'character':
+                    label = f"{actors.get(aid,aid)}的脸、身形和穿戴"
+                elif ref['kind'] == 'location':
+                    label = ('沿用材质和光向，按新视点安排可见区域' if item['kind'] == 'location' else
+                             '沿用空间和主光，按本镜取景，保持实物相对位置')
+            anchors.append(f"图{n} {aid} {label}")
+        prompt = '。'.join(anchors) + '。\n' + prompt
+    if p.get('studio_direction') == 1 and item.get('kind') in ('character','portrait'):
+        if p.get('art_brief') == 2:
+            return prompt
+        return '写实真人选角照，平实自然，保留真实年龄与面部不对称。\n' + prompt
+    return p.get('style', '') + '\n' + prompt
+
+
 def signature(root, p, item, seen=()):
     if item['id'] in seen:
         raise ValueError('美术引用存在循环')
@@ -22,8 +89,9 @@ def signature(root, p, item, seen=()):
         ref = approved_asset(root, p, aid, (*seen, item['id']))
         refs.append((aid, ref['sha256']))
     return digest({'id': item['id'], 'kind': item['kind'], 'description': item.get('description'),
-                   'prompt': item['prompt'], 'style': p.get('style'),
-                   'ratio': item.get('ratio', p['ratio']), 'references': refs})
+                   'prompt': image_prompt(root, p, item) if p.get('continuous_takes') == 1 else frame_prompt(p, item),
+                   'style': p.get('style'),
+                   'ratio': image_ratio(p, item), 'references': refs})
 
 
 def approved_asset(root, p, aid, seen=()):
@@ -74,7 +142,7 @@ def main():
                 print(item['id'], item['kind'], item.get('selected') or '未选定')
             return
         if args.command == 'generate':
-            raise ValueError('图片使用内置 GPT Image；Grok 只生成视频。请执行 plan → imagegen → import --fingerprint。')
+            raise ValueError('图片使用内置 GPT Image。请执行 plan → imagegen → import --fingerprint。')
         item = next(i for i in library['items'] if i['id'] == args.asset_id)
         from auto_flow import enabled
         local_db = root / '.video-flow.sqlite3'
@@ -86,8 +154,8 @@ def main():
                 ref = approved_asset(root, p, aid)
                 refs.append({'asset_id': aid, 'file': str(local(root, ref['file'])), 'sha256': ref['sha256']})
             print(json.dumps({'image_provider': 'builtin', 'asset_id': item['id'],
-                              'prompt': p.get('style', '') + '\n' + item['prompt'],
-                              'ratio': item.get('ratio', p['ratio']),
+                              'prompt': image_prompt(root, p, item),
+                              'ratio': image_ratio(p, item),
                               'references': refs, 'fingerprint': signature(root, p, item),
                               'next': '使用内置 imagegen 生成，保存后 import --fingerprint <本计划fingerprint>；实际看图后 approve'},
                              ensure_ascii=False, indent=2))

@@ -21,6 +21,8 @@ def post_inputs(root, p, data):
     # Re-configuring the same plan for a new script cannot re-bind an older export.
     binding = {'story':stage_fingerprint(root,p,data,'script'),'workflow_plan':workflow_plan,'project':{k:p.get(k) for k in ('width','height','fps','ratio','audio_mode','tts','subtitles','bgm')},'media':media,
                    'bgm_hash':file_hash(local(root,p['bgm']['file'])) if p.get('bgm') else None}
+    if p.get('dialogue_edit') == 1:
+        binding['dialogue_edit'] = 1
     if p.get('audio_mode') == 'external':
         binding['external_mix_hash'] = file_hash(local(root,'audio/mix.wav'))
     return digest(binding)
@@ -86,6 +88,8 @@ def stage_fingerprint(root, p, data, stage):
              'selected':approved_asset(root,p,a['id'])['sha256']} for a in library]})
     if stage == 'director':
         from quality import MARKER
+        if p.get('shot_design') == 1:
+            creative['shot_design'] = 1
         excluded = {'speech','selected_take','frame_history','highlights'}
         if 'film_review' not in p:
             excluded.update(('edit','sfx'))

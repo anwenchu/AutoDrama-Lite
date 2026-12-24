@@ -1,13 +1,10 @@
 """Local timing checks. No media generation, network, or encoding."""
-from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/nc-drama/scripts'))
-import budget
 import check
 import quality
 import workflow
@@ -31,7 +28,7 @@ class ApiTimelineTests(unittest.TestCase):
         timing.validate_api_timeline(dict(api_seconds=7, target_seconds=14), [dict(seconds=7)]*2)
         timing.validate_api_timeline(dict(self.config, target_seconds=6), self.shots[-1:])
 
-    def test_independent_edits_round_down_per_shot_and_keep_api_cost_basis(self):
+    def test_independent_edits_round_down_per_shot_and_keep_api_duration(self):
         windows = [(0, 4.5), (3, 4.8), (4, 7.2), (5, 6.5)]
         shots = [dict(id=f'S{i}', seconds=10, beat_refs=[f'B00{i}'], edit={'in': a, 'out': b},
                       prompt='灯亮起', purpose='揭示', visual='走廊', action='开灯',
@@ -67,14 +64,10 @@ class ApiTimelineTests(unittest.TestCase):
             (root/'script.md').write_text(' '.join(data['required_beats']), encoding='utf-8')
             data['script_sha256'] = check.file_hash(root/'script.md')
             self.assertEqual(check.validate(root, p, data), [])
-        pricing = dict(verified_at=datetime.now(timezone.utc).date().isoformat(),
-                       video={'offline': {'720p': '.03'}}, video_image_input='.01')
-        cfg = dict(kind='grok', model='offline', resolution='720p', pricing=pricing)
+        cfg = dict(kind='grok', model='offline', resolution='720p')
         bodies = [grok.build_body(None, p, s, cfg) for s in shots]
         self.assertEqual([body['duration'] for body in bodies], [1, 5, 15])
         self.assertTrue(all(body['generate_audio'] for body in bodies))
-        cost = sum(budget.quote(cfg, 'video', dict(body, image=True)) for body in bodies)
-        self.assertEqual(cost, Decimal('.66'))
         plan = source_cut.plan(None, p, data, [])
         self.assertEqual([r['frame_count'] for r in plan['clips']], [24, 43, 318])
         self.assertEqual(plan['timeline_duration'], 385/24)

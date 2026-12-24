@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import urllib.request
 import urllib.parse
-from common import read, save, load, shot, inputs, preflight, lock, probe, local, file_hash, stamp, digest, managed_database
+from common import read, save, load_key_file, shot, inputs, preflight, lock, probe, local, file_hash, stamp, digest, managed_database
 
 
 def field(data, path):
@@ -46,6 +46,26 @@ def substitute(value, values):
     if isinstance(value, list):
         return [substitute(v, values) for v in value]
     return values.get(value, value) if isinstance(value, str) else value
+
+
+def build_request(root, project, shot, config):
+    """Produce the safe-to-redact plan and the exact provider body from the same inputs."""
+    from grok import build_body
+    if config.get('kind') == 'seedance':
+        import seedance
+        seedance.validate_target(config)
+        seedance.validate_model(config)
+        seedance.validate_duration(shot['seconds'])
+        plan = build_body(root, project, shot, config)
+        return plan, seedance.payload(plan)
+    if config.get('kind') == 'grok':
+        from check import video_config
+        expected = video_config(config['model'], config.get('resolution', '720p'))
+        if any(config.get(k) != expected[k] for k in ('kind','submit_url','poll_url','api_key_env')):
+            raise ValueError('Grok 必须使用 xAI 官方接口和 XAI_API_KEY')
+        plan = build_body(root, project, shot, config)
+        return plan, plan
+    raise ValueError('plan 仅支持 Grok 和 Seedance')
 
 
 def latest(tasks, sid):
@@ -92,10 +112,9 @@ def require_managed_submission(root, project, shot_id, retake, issue_key):
                 raise ValueError('本地项目暂停或任务版本已变化，未提交视频')
             if project_engine_dir({**dict(flow_project), 'path':str(db_path.parent)}) != root.resolve():
                 raise ValueError('引擎项目目录与本地工作流不一致')
-            pending = db.execute("SELECT 1 FROM events WHERE (kind IN "
+            pending = db.execute("SELECT 1 FROM events WHERE kind IN "
                 "('script_impact_pending','script_sync_pending','video_settings_sync_pending') "
-                "OR (kind='budget_sync_pending' AND ?='video_retake')) AND state='pending' LIMIT 1",
-                (row['kind'],)).fetchone()
+                "AND state='pending' LIMIT 1").fetchone()
             if pending or Store.segment_needs_timeline_sync(db, row['segment_id']) or Store.pending_storyboard_write(db):
                 raise ValueError('剧本、创作、分镜或视频设置尚未同步，未提交视频')
             problem = Store.storyboard_review_problem(db, db_path.parent, flow_project, segment)
@@ -127,12 +146,9 @@ def main():
     with lock(root):
         # Read the storyboard only after acquiring the same lock used by writers.
         database = managed_database(root)
-        if database is not None or args.managed_plan or os.environ.get('VIDEO_FLOW_SUBMISSION_TOKEN'):
-            # Managed secrets may only be supplied by the coordinator. Never
-            # load keys from mutable project files, including for a plan.
-            p, data = read(root / 'project.json'), read(root / 'shots.json')
-        else:
-            root, p, data = load(root)
+        # Only standalone submissions and polls need a local key. Polls use
+        # the accepted task's provider even if provider.json has since changed.
+        p, data = read(root / 'project.json'), read(root / 'shots.json')
         tasks = read(root / 'tasks.json')
         if args.command == 'status':
             for t in tasks['takes']:
@@ -171,16 +187,13 @@ def main():
                 p = ReviewProject(p, review_refs(db, root, shot_ids=[s['id']]))
         if args.command == 'plan':
             config = read(root / 'provider.json')
-            if config.get('kind') != 'grok':
-                raise ValueError('plan 当前用于 Grok 配置')
-            from grok import build_body
-            body = build_body(root, p, s, config)
+            plan, body = build_request(root, p, s, config)
             if args.managed_plan:
                 from video_flow.payment import request_evidence
-                body['_managed_request'] = request_evidence(config, body, current)
-            if 'image' in body:
-                body['image']['url'] = '(本地首帧将以 data URI 发送，未提交)'
-            print(json.dumps(body, ensure_ascii=False, indent=2))
+                plan = dict(plan, _managed_request=request_evidence(config, body, current))
+            if 'image' in plan:
+                plan = dict(plan, image={'url': '(本地首帧将以 data URI 发送，未提交)'})
+            print(json.dumps(plan, ensure_ascii=False, indent=2))
             return
         if args.command in ('submit', 'import'):
             managed_job = None
@@ -208,15 +221,18 @@ def main():
                 from video_flow.payment import require_target
                 require_target(config)
             if config:
+                if config.get('kind') not in ('grok','seedance') and config['api_key_env'] in ('ARK_API_KEY','XAI_API_KEY'):
+                    raise ValueError('通用模板不能使用官方视频接口的密钥')
+                if not managed_job:
+                    load_key_file(root, config)
                 urlcheck(config['submit_url'])
                 if not os.environ.get(config['api_key_env']):
                     raise ValueError('缺少环境变量 ' + config['api_key_env'])
             # Validate/compile before persisting submission intent; local errors cannot incur a charge.
             body = None
             if config:
-                if config.get('kind') == 'grok':
-                    from grok import build_body
-                    body = build_body(root, p, s, config)
+                if config.get('kind') in ('grok', 'seedance'):
+                    _, body = build_request(root, p, s, config)
                     if p.get('audio_mode') == 'narration' and s.get('narration'):
                         from speech import checked_speech
                         checked_speech(root, p, s)
@@ -238,29 +254,28 @@ def main():
                 tasks['takes'].append(t)
                 save(root / 'tasks.json', tasks)
             else:
-                from budget import quote, reserve
-                from workflow import require_submission, consume
-                from auto_flow import enabled as auto_enabled
+                from workflow import require_submission, consume, switch_provider
+                if any(take['id'] == t['id'] or (managed_job and take.get('managed_job_id') == managed_job)
+                       for take in tasks['takes']):
+                    raise ValueError('任务已登记，不能重复提交')
                 if managed_job:
                     from video_flow.payment import verify_final
-                    amount, request_sha256 = verify_final(database, permit, config, body, current)
+                    _, request_sha256 = verify_final(database, permit, config, body, current)
+                    switch_provider(root, config)  # Recover a proven pre-upgrade model switch.
                     t.update(managed_job_id=managed_job, request_sha256=request_sha256)
-                else:
-                    amount = quote(config, 'video', body, auto=auto_enabled(p))
                 # Only an exact source verified against the coordinator's immutable authorization
                 # may count as an existing take when the engine never imported that media.
-                asset = (permit['authorization'].get('confirmation') or {}).get('asset') if managed_job else None
-                grant = require_submission(root, p, data, s, args.retake, amount, args.grant, args.issue_key,
-                                           verified_asset=asset)
-                reserve(root, p, t['id'], 'video', amount, retake=args.retake,
-                        managed_job_id=managed_job, request_sha256=t.get('request_sha256'))
+                confirmation = permit['authorization'].get('confirmation') if managed_job else None
+                grant = require_submission(root, p, data, s, args.retake, args.grant, args.issue_key,
+                                           verified_asset=(confirmation or {}).get('asset'),
+                                           confirmed_retake=bool(confirmation))
                 # Consume before any network call; failures/unknown outcomes never restore permission.
-                consume(root, grant, s['id'], t['id'], amount)
+                consume(root, grant, s['id'], t['id'])
                 t['workflow_grant'] = grant
                 tasks['takes'].append(t)
                 save(root / 'tasks.json', tasks)  # Persist intent before network.
                 try:
-                    if config.get('kind') != 'grok':
+                    if config.get('kind') not in ('grok', 'seedance'):
                         from quality import generation_prompt
                         body = substitute(config['body'], {'$prompt': generation_prompt(p, s), '$seconds': s['seconds'],
                                           '$ratio': p['ratio'], '$id': t['id']})
@@ -273,9 +288,6 @@ def main():
                     from submission import failure
                     t.update(failure(error))
                     save(root / 'tasks.json', tasks)
-                    if auto_enabled(p) and t['status'] == 'submission_rejected':
-                        from budget import settle_explicit_rejection
-                        settle_explicit_rejection(root, t['id'], t['http_status'])
                     raise ValueError(t['reason'])
                 save(root / 'tasks.json', tasks)
         else:
@@ -290,11 +302,19 @@ def main():
                 if t['status'] not in ('submitted', 'running', 'remote_succeeded'):
                     raise ValueError('任务不在可查询状态')
                 config = t['provider']
+                if config.get('kind') == 'seedance':
+                    from seedance import validate_target
+                    validate_target(config)
                 if database is not None:
                     from video_flow.payment import require_target
                     require_target(config)
+                else:
+                    load_key_file(root, config)
                 url = config['poll_url'].replace('{task_id}', urllib.parse.quote(t['remote_id'], safe=''))
                 response = request(url, config)
+                if (config.get('kind') == 'seedance' and 'id' in response
+                        and str(response['id']) != t['remote_id']):
+                    raise ValueError('Seedance 返回的任务 ID 与原任务不一致')
                 status = field(response, config['status_path'])
                 if status in config['success_values']:
                     if config.get('kind') == 'grok' and response.get('video', {}).get('respect_moderation') is False:

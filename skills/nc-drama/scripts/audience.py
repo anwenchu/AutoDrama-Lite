@@ -27,12 +27,14 @@ def validate_audience(root, project, report):
         return
     passages = _passages((root / 'script.md').read_text(encoding='utf-8'))
     targets = {}
+    needed = set()
     if 'film_review' in project:
         from common import read
         import film_story
         film_story.enabled(project)
         story = read(root/'creative.json').get('story')
         film_story.validate_story(story, list(passages))
+        needed = {row[side] for row in story.get('callbacks', []) for side in ('setup', 'payoff')}
         targets = {key: story['arc'][role] for key, role in film_story.SCRIPT_CHECKS.items()}
     checks = report.get('checks')
     if not isinstance(checks, dict):
@@ -57,6 +59,7 @@ def validate_audience(root, project, report):
             observation = _line(entry.get('observation'))
             if not observation or observation == quote:
                 raise AudienceEvidenceError(f'{key} 需用 observation 解释观众从这处线索能推断什么')
+            needed.discard(ref)
             if key in targets and ref != targets[key]:
                 continue
             if key == 'story_engagement':
@@ -80,3 +83,7 @@ def validate_audience(root, project, report):
             raise AudienceEvidenceError(f'{key} 重复了另一项的判读，请具体说明本项对观众理解的影响')
         readings.update(note for _, note in anchors)
         previous = min(pos for pos, _ in anchors)
+
+    if needed:
+        raise AudienceEvidenceError('跨场呼应还需在原有 story_engagement 等检查中引用以下节拍的原文并解释观众理解：'
+                                    + '、'.join(sorted(needed)))

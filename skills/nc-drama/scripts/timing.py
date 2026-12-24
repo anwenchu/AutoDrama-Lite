@@ -100,6 +100,29 @@ def shot_frames(shot, fps):
     return frames
 
 
+def picture_events(shot, fps, *, start=None, frames=None):
+    """Source seconds in the storyboard, zero-based frames on the chosen cut."""
+    edit = shot.get('edit', {})
+    if not any(key in edit for key in ('freeze_at', 'black_at')):
+        return {}
+    if start is None:
+        start = source_window(shot)[0]
+    if frames is None:
+        frames = shot_frames(shot, fps)
+    events = {}
+    for key in ('freeze_at', 'black_at'):
+        if key not in edit:
+            continue
+        # Use the first displayed frame at or after the cue.
+        index = math.ceil((number(edit[key]) - start) * fps - 1e-7)
+        if edit[key] < start or not 0 <= index < frames:
+            raise ValueError(f"{shot['id']} edit.{key} 必须落在本次保留的画面内")
+        events[key] = index
+    if len(events) == 2 and events['freeze_at'] >= events['black_at']:
+        raise ValueError(f"{shot['id']} 定格和切黑之间至少保留一帧")
+    return events
+
+
 def retained_seconds(project, shot):
     if project.get('api_seconds') is None:
         return shot_duration(shot)

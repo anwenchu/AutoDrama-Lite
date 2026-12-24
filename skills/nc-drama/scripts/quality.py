@@ -4,8 +4,8 @@ import json
 import re
 import film_story
 from common import read, save, load, file_hash, digest, local, lock, stamp
-from rehearsal import modern, rehearse, cuts
-from timing import retained_seconds, validate_api_length
+from rehearsal import modern, rehearse, cuts, _spoken_parts
+from timing import retained_seconds, retained_window, validate_api_length, picture_events
 from audience import validate_audience
 
 POLICY = 'enterprise-v1'
@@ -135,6 +135,11 @@ def prompt_diagnostics(p, s, *, timeline=None):
     if modern(p):
         issues,beats = rehearse(p, s, body)
         findings.extend(issues)
+        if not any(x['severity']=='blocker' for x in findings):
+            try:
+                picture_events(s, p.get('fps', 24))
+            except ValueError as exc:
+                findings.append(dict(shot=s.get('id'), code='picture_window', severity='blocker', evidence=str(exc)))
         if film_story.enabled(p):
             findings.extend(dict(shot=s.get('id'), code=code, severity='blocker', evidence=issue)
                             for code, issue in film_story.screen_issues(s, body))
@@ -143,8 +148,69 @@ def prompt_diagnostics(p, s, *, timeline=None):
     return findings
 
 
+def _stage(p, s, body):
+    """Compile directions only after validating the author's words and their order."""
+    if p.get('shot_design') != 1 or not modern(p):
+        return body
+    lines = s.get('dialogue', [])
+    cast = set(s.get('characters', []))
+    names = {c['name'] for c in p.get('characters', []) if c.get('id') in cast and c.get('name')}
+    visible = cast | names
+    continuous = p.get('continuous_takes') == 1
+    if s.get('directed') and p.get('scene_direction') == 1:
+        # The saved text already carries actor, voice and movement timings.
+        guide = '同一机位连续实拍，不切镜。'
+        if not cast:
+            guide += '无人空镜。'
+        elif any(line.get('delivery') == 'offscreen_in_scene' for line in lines):
+            guide += '画外人不入画，听者不跟口型。'
+        elif len(cast) == len(names) == 1:
+            guide += f'只拍{next(iter(names))}。'
+        if (s.get('sound') or {}).get('clean') is True:
+            guide += '道具和动作保持安静。'
+        guide += '只说引号内的原话。' if lines else '只收环境声。'
+        if p.get('studio_direction') == 1 and lines:
+            guide += '每句一次，收住尾音后保持现场声。'
+        return guide + '无配乐，不叠字幕。\n' + body
+    guide = ('同一空间连续实拍，不切镜、不叠化。' if continuous else
+             '按本镜设计取景，背景、门窗和反光中不自行添加或复制人物。')
+    if len(cast) == len(names) == 1 and lines:
+        guide += f'本镜入画的剧情角色只有{next(iter(names))}一人。'
+    elif continuous and not cast:
+        guide += '无人空镜。'
+    if any(d.get('delivery') == 'offscreen_in_scene' for d in lines):
+        guide += '画外话只出声，画内听者不代说、不跟口型。'
+    if any(d.get('addressee') and d['addressee'] not in visible for d in lines):
+        guide += '听者始终留在画框外。' if continuous else '未入画的听者始终留在画框外，只用画内人的视线交代方位。'
+    if (s.get('sound') or {}).get('clean') is True:
+        guide += ('动作和道具保持安静。' if continuous else
+                  '原声只收本镜指定的人声与连续轻环境底声。动作和道具保持安静，特效声后期加。')
+    if continuous:
+        if p.get('audio_mode', 'native') == 'native':
+            guide += '只说指定台词，收完尾音留反应。' if lines else '只收环境声。'
+        guide += '无配乐，不叠加字幕。'
+    else:
+        if lines and p.get('audio_mode', 'native') == 'native':
+            guide += '台词只用原声说出，不把话语画成文字。'
+        guide += '保留剧情所需的实物标识，全程不叠加字幕、对白框或水印。'
+    # Use the same ordered, masked occurrences as the rehearsal. Never edit a
+    # spoken phrase, repeat an action, or turn an internal field into dialogue.
+    directions, _ = _spoken_parts(body, lines)
+    cursor, insertions = 0, []
+    for cue in (s.get('execution') or {}).get('cues', []):
+        i = directions.find(cue['cue'], cursor)
+        if i < 0:
+            break
+        cursor = i + len(cue['cue'])
+        if cue.get('land') is True:
+            insertions.append((i, f"到第{cue['until']:g}秒时，"))
+    for i, text in reversed(insertions):
+        body = body[:i] + text + body[i:]
+    return guide + '\n' + body
+
+
 def generation_prompt(p, s):
-    return _validated_text(p,s,prompt_diagnostics(p,s))
+    return _stage(p, s, _validated_text(p,s,prompt_diagnostics(p,s)))
 
 
 def _validated_text(p,s,checks):
@@ -188,9 +254,13 @@ def _screen_plan(root, p, data, *, complete=False):
         if refs != [beat['id'] for beat in creative['beats']]:
             raise ValueError('全片导演审查须按顺序覆盖全剧本节拍')
     board = read(root/'shots.json').get('shots') if not complete and (root/'shots.json').exists() else None
-    reveals = film_story.validate_arc(p, story, shots, board=film_story.review_shots(p, board or []), complete=complete)
-    return dict(viewing_promise=story['viewing_promise'], expectation=story['expectation'],
+    board = film_story.review_shots(p, board or [])
+    reveals = film_story.validate_arc(p, story, shots, board=board, complete=complete)
+    plan = dict(viewing_promise=story['viewing_promise'], expectation=story['expectation'],
                 effect=story['effect'], arc=story['arc'], reveals=reveals)
+    if story.get('callbacks'):
+        plan['callbacks'] = film_story.validate_callbacks(p, story, shots, board=board, complete=complete)
+    return plan
 
 
 def validate_edges(root,p,data, *, complete=False):
@@ -200,6 +270,42 @@ def validate_edges(root,p,data, *, complete=False):
         findings,_ = cuts(data,_plan(root),check_body=True)
         if findings:
             raise ValueError(findings[0]['evidence'])
+
+
+def _design_notes(p, shot):
+    """Show concrete planning conflicts on the existing audit. No additional review."""
+    marks = picture_events(shot, p.get('fps',24))
+    start, end = retained_window(p, shot)
+    cues = shot.get('execution', {}).get('cues', [])
+    lines = shot.get('dialogue', [])
+    critical = [dict(result=c['cue'], by=c['until'], seconds_before_cut=round(end-c['until'], 4))
+                for c in cues if c.get('land') is True]
+    notes = []
+    # A busy shot can still work. Advise the existing rehearsal, never gate it.
+    speakers = {d.get('speaker') for d in lines}
+    if len(cues) >= 5 and (len(speakers)>1 or len(cues) >= end-start):
+        notes.append(('crowded_action', '本镜有%d个动作和%d句对白。优先留住引起下一拍的动作，能在开镜前完成的移到起幅。' %
+                      (len(cues), len(lines))))
+    if (shot.get('sound') or {}).get('clean') is True and not shot.get('sfx'):
+        notes.append(('clean_track', '本镜只收人声与底声。需有事件声时把获准的音源落在 sfx，刻意留白可保持现状。'))
+    directions, _ = _spoken_parts(shot['prompt'].split(MARKER,1)[0], lines)
+    if re.search(r'画外[^。！？；，\n]{0,10}(?:低头|转身|抬手|伸手|点头|皱眉|抬眼|摇头|眨眼|整理|弯腰|走到)', directions):
+        notes.append(('offscreen_action', '画外人带有可见动作。只留声源或画内反应，把需要看见的动作留给入画镜。'))
+    if marks:
+        stop = start + min(marks.values()) / p.get('fps',24)
+        if any(c['until'] > stop+1e-6 for c in cues):
+            notes.append(('covered_action', '定格或黑场会盖住计划动作，先让动作落定。'))
+        if p.get('audio_mode') == 'native' and any(d.get('delivery','on_screen') == 'on_screen'
+                and d['until'] > stop+1e-6 for d in lines):
+            notes.append(('covered_speech', '画内台词延伸到静止画面之后，核对口型收尾或明确画外声源。'))
+    elif any(re.search('画面定格|定格在|切黑并|收至全黑', c['cue']) for c in cues):
+        notes.append(('picture_direction', '精确停格或切黑请安排在 edit.freeze_at 或 edit.black_at，原片只演到稳定状态。'))
+    result = {}
+    if critical:
+        result['landings'] = critical
+    if marks:
+        result['picture_frames'] = marks
+    return result, [dict(shot=shot['id'], severity='warning', code=k, evidence=v) for k,v in notes]
 
 
 def audit_prompts(root, p, data):
@@ -212,10 +318,10 @@ def audit_prompts(root, p, data):
         findings.extend(checks)
         text = None
         try:
-            if modern(p) and config.get('kind')=='grok':
+            if modern(p) and config.get('kind') in ('grok','seedance'):
                 validate_duration(shot.get('seconds'))
-            text = _validated_text(p,shot,checks)
-            if config.get('kind')=='grok':
+            text = _stage(p,shot,_validated_text(p,shot,checks))
+            if config.get('kind') in ('grok','seedance'):
                 dict_style = p.get('style')
                 if dict_style and shot.get('first_frame') and not modern(p):
                     findings.append(dict(shot=shot['id'],code='global_style',severity='warning',
@@ -224,15 +330,31 @@ def audit_prompts(root, p, data):
         except ValueError as exc:
             if not any(x['severity']=='blocker' for x in checks):
                 findings.append(dict(shot=shot['id'],code='prompt',severity='blocker',evidence=str(exc)))
-        shots.append(dict(id=shot['id'], seconds=shot.get('seconds'), prompt=text, timeline=timeline))
+        row = dict(id=shot['id'], seconds=shot.get('seconds'), prompt=text, timeline=timeline)
+        if text and modern(p):
+            details, notes = _design_notes(p, shot)
+            row.update(details)
+            findings.extend(notes)
+        shots.append(row)
     problems, edges = cuts(data,_plan(root),check_body=modern(p))
     if modern(p):
         findings.extend(problems)
+        for edge in edges:
+            match = edge.get('match')
+            if (edge.get('type')=='continuous' and isinstance(match,str)
+                    and re.search('(?:自己|自身|他|她|你|我)的?[左右](?:侧|边|方)', match)):
+                findings.append(dict(shot=edge['from'] if edge.get('end_state') else edge['to'],
+                    code='relative_side',severity='warning',
+                    evidence=f"{edge['from']}→{edge['to']} 的「{match}」依赖人物朝向。用固定物或持物人写同一结果，两镜分别标出画面方位。"))
     extra = {}
     if film_story.enabled(p):
         try:
             extra['screen_plan'] = _screen_plan(root,p,data)
+            extra['screen_plan']['coverage'] = film_story.coverage(p, data['shots'])
             reveals = extra['screen_plan']['reveals']
+            extra['screen_plan']['exchanges'] = film_story.exchanges(
+                p, data['shots'], coverage_rows=extra['screen_plan']['coverage'],
+                prompts={s['id']: s['prompt'] for s in shots})
             if (len(reveals) == len(film_story.ROLES)
                     and all(r['track'] == 'hold' and r['shot'] == reveals[0]['shot'] for r in reveals)):
                 findings.append(dict(shot=reveals[0]['shot'], code='static_arc', severity='warning',
@@ -245,13 +367,13 @@ def audit_prompts(root, p, data):
 
 def validate_direction(p, data, *, root=None, complete=False):
     from grok import validate_duration
-    grok = (modern(p) and root is not None and (root/'provider.json').is_file()
-            and read(root/'provider.json').get('kind')=='grok')
+    builtin_video = (modern(p) and root is not None and (root/'provider.json').is_file()
+            and read(root/'provider.json').get('kind') in ('grok','seedance'))
     for c in p.get('characters', []):
         require_text(c, ('voice',), 'project character ' + c['id'])
     for s in data.get('shots', []):
         sid = s['id']
-        if grok:
+        if builtin_video:
             try:
                 validate_duration(s.get('seconds'))
             except ValueError as exc:
@@ -395,7 +517,11 @@ def compile_prompts(root, p, data):
     for s in updated['shots']:
         # An explicit compile may migrate a *validated* legacy suffix. Normal
         # reads and submissions never rewrite a project or its old fingerprints.
-        s['prompt'] = generation_prompt(p, s)
+        if (p.get('scene_direction') == 1 and p.get('audio_mode', 'native') == 'native'
+                and (not s.get('prompt') or s.get('directed'))):
+            from scene_direction import render
+            s.update(render(p, s))
+        s['prompt'] = _validated_text(p, s, prompt_diagnostics(p, s))
     validate_direction(p, updated, root=root)
     save(root/'shots.json', updated)
 

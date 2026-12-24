@@ -2,7 +2,6 @@
 import argparse
 import copy
 from common import read, save, load, local, file_hash, digest, inputs, lock, stamp, binary, run, verification
-from budget import money
 from auto_flow import enabled as auto_enabled
 
 
@@ -11,9 +10,45 @@ def state(root):
     return read(f) if f.exists() else {'version': 1, 'plan': None, 'grants': [], 'cuts': [], 'reviews': [], 'history': []}
 
 
-def project_binding(root, p):
+def project_binding(root, p, provider_hash=None):
     return digest({'creative_policy':p.get('creative_policy'), 'creative':file_hash(root/'creative.json') if (root/'creative.json').exists() else None, 'source': file_hash(root/'source.md'), 'script': file_hash(root/'script.md'),
-                   'provider': digest(read(root/'provider.json')), 'project': {k: p.get(k) for k in ('title', 'target_seconds', 'ratio', 'story_mode', 'audio_mode', 'style')}})
+                   'provider': provider_hash or digest(read(root/'provider.json')), 'project': {k: p.get(k) for k in ('title', 'target_seconds', 'ratio', 'story_mode', 'audio_mode', 'style')}})
+
+
+def switch_provider(root, config):
+    """Caller holds the engine lock. Rebind only a previously valid automatic plan."""
+    from check import video_config
+    path = root/'provider.json'
+    previous = read(path)
+    w = state(root)
+    if w.get('plan') is not None:
+        p = read(root/'project.json')
+        bound = w.get('binding')
+        if bound != project_binding(root, p):
+            # Older workbenches changed provider.json alone. An original managed
+            # take can prove the exact earlier binding, including all creative inputs.
+            takes = read(root/'tasks.json')['takes']
+            if not any(t.get('managed_job_id') and t.get('remote_id') and t.get('provider_hash')
+                       and t['provider_hash'] == digest(t.get('provider'))
+                       and bound == project_binding(root, p, t['provider_hash']) for t in takes):
+                raise ValueError('制作约定已过期，不能自动重绑视频配置')
+        elif previous == config:
+            return
+        if not auto_enabled(p) or w.get('revision') != digest(w['plan']):
+            raise ValueError('制作约定已过期或未启用自动模式，不能自动重绑视频配置')
+    if not config.get('model') or config != video_config(config['model'], config.get('resolution')):
+        raise ValueError('仅允许切换到受支持的官方视频模型配置')
+    if previous != config:
+        save(path, config)
+    if w.get('plan') is None:
+        return
+    try:
+        w['binding'] = project_binding(root,p)
+        save(root/'workflow.json', w)
+    except Exception:
+        if previous != config:
+            save(path, previous)
+        raise
 
 
 def validate_plan(data, plan, *, automatic=False):
@@ -101,7 +136,8 @@ def take_binding(root,p,s,t):
 
 def _mix_windows(p, data):
     """Absolute source windows for whole-film audio, using edit.render's actual frame boundaries."""
-    if p.get('audio_mode') != 'external' and not p.get('bgm'):
+    if (p.get('audio_mode') != 'external' and not p.get('bgm') and
+            not any('bridge_seconds' in c for s in data['shots'] for c in s.get('sfx', []))):
         return {}
     from timing import shot_frames
     windows = {}
@@ -126,7 +162,16 @@ def _cut_inputs(root,p,data,w,ids):
                        'edit':{k:s.get(k) for k in ('graphics','edit','speech','narration','sfx','highlights','voice_schedule')}})
         if windows:
             result[-1]['mix_frames'] = windows[s['id']]
-    return {'revision':w.get('revision'),'binding':project_binding(root,p),'clips':result,
+    # A cue may start before both reviewed shots. Its placement can change
+    # even when their absolute frame windows do not.
+    anchors = {}
+    if 'cues' in (p.get('bgm') or {}):
+        anchors['music_anchors'] = {c['shot']: windows[c['shot']] for c in p['bgm']['cues']}
+    bridges = [dict(shot=s['id'], frames=windows[s['id']], cue=c, sha256=file_hash(local(root,c['file'])))
+               for s in data['shots'] for c in s.get('sfx', []) if 'bridge_seconds' in c]
+    if bridges:
+        anchors['bridge_anchors'] = bridges
+    return {**anchors, 'revision':w.get('revision'),'binding':project_binding(root,p),'clips':result,
                    'bgm_hash':file_hash(local(root,p['bgm']['file'])) if p.get('bgm') else None,
                    'external_mix_hash':file_hash(root/'audio/mix.wav') if p.get('audio_mode')=='external' else None,
                    'output':{k:p.get(k) for k in ('width','height','fps','subtitles','bgm')}}
@@ -363,7 +408,7 @@ def require_take_review(root,p,s,t):
         raise ValueError('需 workflow.py inspect 的实际逐镜视听检查记录，单条--note不能批准')
 
 
-def authorize(root,p,data,shots,limit,evidence,kind='initial',base_take=None):
+def authorize(root,p,data,shots,evidence,kind='initial',base_take=None):
     w=ready(root,p,data)
     if kind not in ('initial','retake') or not evidence.strip() or not shots or len(shots)!=len(set(shots)):
         raise ValueError('授权需明确镜头、类型和用户原话依据')
@@ -374,16 +419,14 @@ def authorize(root,p,data,shots,limit,evidence,kind='initial',base_take=None):
     if kind=='retake':
         if len(shots)!=1 or not any(t['id']==base_take and t['shot_id']==shots[0] for t in tasks):
             raise ValueError('重拍授权须单独指定一个镜头及已有候选--base-take')
-    amount=money(limit)
-    if amount<=0:raise ValueError('单次范围授权费用需为正数')
-    g={'id':'G'+stamp(),'shots':shots,'kind':kind,'max_cost':str(amount),'user_evidence':evidence,'base_take':base_take,
+    g={'id':'G'+stamp(),'shots':shots,'kind':kind,'user_evidence':evidence,'base_take':base_take,
        'prior_ids':[t['id'] for t in tasks if t['shot_id'] in shots], 'revision':w['revision'],
        'inputs':{s['id']:inputs(root,p,s) for s in data['shots'] if s['id'] in shots},'consumed':{}}
     w['grants'].append(g);save(root/'workflow.json',w)
     return g
 
 
-def require_submission(root,p,data,s,retake,amount,grant_id=None,issue_key=None,*,verified_asset=None):
+def require_submission(root,p,data,s,retake,grant_id=None,issue_key=None,*,verified_asset=None,confirmed_retake=False):
     w=ready(root,p,data)
     if w.get('hold'):raise ValueError('制作已停止：'+w['hold']['reason']+'；只允许本地分析/剪辑和恢复原任务')
     check_graphics(data,w)
@@ -404,8 +447,9 @@ def require_submission(root,p,data,s,retake,amount,grant_id=None,issue_key=None,
             count=sum(1 for t in issue_takes if t.get('status')!='submission_rejected')
             if count >= p['auto_flow']['same_issue_limit']:
                 raise ValueError('该镜头同一问题已达到重做上限')
-        return 'auto-flow'
-    if not pilot_confirmed(root,p,data,w):
+        if not retake or confirmed_retake:
+            return 'auto-flow'
+    elif not pilot_confirmed(root,p,data,w):
         if s['id'] not in w['plan']['pilot_shots']:
             raise ValueError('代表性样片尚未完成实际拼接视听与用户风格确认，禁止扩量')
     elif not retake:
@@ -423,17 +467,16 @@ def require_submission(root,p,data,s,retake,amount,grant_id=None,issue_key=None,
         if g['revision']!=w['revision'] or g['kind']!=('retake' if retake else 'initial') or s['id'] not in g['shots'] or s['id'] in g['consumed']:continue
         if g['inputs'].get(s['id'])!=inputs(root,p,s):continue
         if retake and g['prior_ids']!=[t['id'] for t in tasks if t['shot_id'] in g['shots']]:continue
-        spent=sum((money(v['cost']) for v in g['consumed'].values()),money(0))
-        if spent+money(amount)<=money(g['max_cost']):return g['id']
-    raise ValueError('缺少当前镜头的有效首次/一次性重拍范围授权；总预算和--retake不能替代具体授权')
+        return g['id']
+    raise ValueError('缺少当前镜头的有效首次/一次性重拍范围授权；--retake不能替代具体授权')
 
 
-def consume(root,grant_id,sid,request_id,amount):
+def consume(root,grant_id,sid,request_id):
     if grant_id == 'auto-flow':
         return
     w=state(root);g=next(g for g in w['grants'] if g['id']==grant_id)
     if sid in g['consumed']:raise ValueError('此镜授权已消费，不能重复提交')
-    g['consumed'][sid]={'request':request_id,'cost':str(amount)};save(root/'workflow.json',w)
+    g['consumed'][sid]={'request':request_id};save(root/'workflow.json',w)
 
 
 @verification()
@@ -524,12 +567,12 @@ def summary(root,p,data):
 def main():
     a=argparse.ArgumentParser(description=__doc__);a.add_argument('command',choices=['configure','authorize','assemble','inspect','confirm','hold','release','status'])
     a.add_argument('project');a.add_argument('--file');a.add_argument('--shots',nargs='+');a.add_argument('--takes',nargs='+')
-    a.add_argument('--kind',default='initial');a.add_argument('--max-cost');a.add_argument('--evidence');a.add_argument('--base-take');a.add_argument('--cut');a.add_argument('--reason')
+    a.add_argument('--kind',default='initial');a.add_argument('--evidence');a.add_argument('--base-take');a.add_argument('--cut');a.add_argument('--reason')
     args=a.parse_args();root,p,data=load(args.project)
     if args.command=='status':print(__import__('json').dumps(summary(root,p,data),ensure_ascii=False,indent=2));return
     with lock(root):
         if args.command=='configure':result=configure(root,p,data,read(args.file))
-        elif args.command=='authorize':result=authorize(root,p,data,args.shots,args.max_cost,args.evidence or '',args.kind,args.base_take)
+        elif args.command=='authorize':result=authorize(root,p,data,args.shots,args.evidence or '',args.kind,args.base_take)
         elif args.command=='assemble':
             if args.kind not in ('pilot','sequence'):raise ValueError('assemble --kind pilot/sequence')
             result=assemble(root,p,data,args.kind,args.shots or [],args.takes or [])

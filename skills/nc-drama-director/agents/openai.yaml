@@ -1,4 +1,4 @@
 interface:
-  display_name: "短剧导演"
-  short_description: "把短剧剧本转为可执行分镜、场面调度、景别运镜、连续性设计和视频提示词；不擅自改台词或管理付费任务。"
-  default_prompt: "使用 $nc-drama-director，完成当前短剧项目中属于你的专业环节，并报告产物、问题和下一步。"
+  display_name: "分镜与表演导演"
+  short_description: "承接整集视点，连排听者反应与说者语气，确定每一镜的拍法、动作与剪点"
+  default_prompt: "使用 $nc-drama-director，连着前后场排对手戏，用最合适的机位保住人物改变主意的瞬间。"

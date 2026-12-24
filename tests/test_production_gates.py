@@ -53,7 +53,7 @@ class ProductionGates(unittest.TestCase):
                    'visual_bridge':'same window and notebook anchor','sound_bridge':'continue same conversation, no clipped syllables',
                    'orientation_cue':'shared kitchen geography'} for i in range(1,4)]}
         workflow.configure(self.root,self.p,self.data,self.plan)
-        workflow.authorize(self.root,self.p,self.data,[s['id'] for s in shots],'.40','synthetic user first-generation scope')
+        workflow.authorize(self.root,self.p,self.data,[s['id'] for s in shots],'synthetic user first-generation scope')
         for stage in ('script','art','director','preflight'):review.record(self.root,self.p,self.data,stage,'pass','offline structure fixture',[])
 
     def take(self,index,approved=True):
@@ -144,7 +144,7 @@ class ProductionGates(unittest.TestCase):
         self.configure_four();self.pilot()
         self.data['shots'][0]['graphics']=[dict(kind='rect',start=0,end=1,x=0,y=0,width=1,height=1,background='#000000')]
         self.assertFalse(workflow.summary(self.root,self.p,self.data)['pilot_confirmed'])
-        with self.assertRaisesRegex(ValueError,'禁止扩量'):workflow.require_submission(self.root,self.p,self.data,self.data['shots'][2],False,'.1')
+        with self.assertRaisesRegex(ValueError,'禁止扩量'):workflow.require_submission(self.root,self.p,self.data,self.data['shots'][2],False)
 
     def test_new_media_bytes_invalidate_cut_review(self):
         self.configure_four();c=self.pilot();(self.root/c['file']).write_bytes(b'changed-cut')
@@ -152,31 +152,31 @@ class ProductionGates(unittest.TestCase):
 
     def test_batch_cannot_advance_before_actual_adjacent_pair_is_reviewed(self):
         self.configure_four();self.pilot()
-        workflow.require_submission(self.root,self.p,self.data,self.data['shots'][2],False,'.1')
+        workflow.require_submission(self.root,self.p,self.data,self.data['shots'][2],False)
         self.take(3)
-        with self.assertRaisesRegex(ValueError,'S002→S003'):workflow.require_submission(self.root,self.p,self.data,self.data['shots'][3],False,'.1')
+        with self.assertRaisesRegex(ValueError,'S002→S003'):workflow.require_submission(self.root,self.p,self.data,self.data['shots'][3],False)
         self.cut([2,3])
-        workflow.require_submission(self.root,self.p,self.data,self.data['shots'][3],False,'.1')
+        workflow.require_submission(self.root,self.p,self.data,self.data['shots'][3],False)
 
-    def test_retake_flag_and_total_budget_are_insufficient(self):
+    def test_retake_flag_requires_explicit_grant(self):
         self.configure_four();self.pilot();s=self.data['shots'][0]
-        with self.assertRaisesRegex(ValueError,'一次性重拍'):workflow.require_submission(self.root,self.p,self.data,s,True,'.1')
-        grant=workflow.authorize(self.root,self.p,self.data,['S001'],'.1','synthetic user explicitly authorizes one new S001 take','retake','T1')
-        self.assertEqual(workflow.require_submission(self.root,self.p,self.data,s,True,'.1'),grant['id'])
-        workflow.consume(self.root,grant['id'],'S001','T-new','.1')
-        with self.assertRaisesRegex(ValueError,'一次性重拍'):workflow.require_submission(self.root,self.p,self.data,s,True,'.1')
+        with self.assertRaisesRegex(ValueError,'一次性重拍'):workflow.require_submission(self.root,self.p,self.data,s,True)
+        grant=workflow.authorize(self.root,self.p,self.data,['S001'],'synthetic user explicitly authorizes one new S001 take','retake','T1')
+        self.assertEqual(workflow.require_submission(self.root,self.p,self.data,s,True),grant['id'])
+        workflow.consume(self.root,grant['id'],'S001','T-new')
+        with self.assertRaisesRegex(ValueError,'一次性重拍'):workflow.require_submission(self.root,self.p,self.data,s,True)
 
     def test_retake_grant_is_stale_after_another_request_even_if_failed(self):
         self.configure_four();self.pilot();s=self.data['shots'][0]
-        workflow.authorize(self.root,self.p,self.data,['S001'],'.1','one specific retake','retake','T1')
+        workflow.authorize(self.root,self.p,self.data,['S001'],'one specific retake','retake','T1')
         tasks=read(self.root/'tasks.json');tasks['takes'].append({'id':'T-new','shot_id':'S001','status':'failed'});save(self.root/'tasks.json',tasks)
-        with self.assertRaisesRegex(ValueError,'一次性重拍'):workflow.require_submission(self.root,self.p,self.data,s,True,'.1')
+        with self.assertRaisesRegex(ValueError,'一次性重拍'):workflow.require_submission(self.root,self.p,self.data,s,True)
 
     def test_failure_receipt_stops_expansion_and_does_not_auto_retake(self):
         self.configure_four();self.take(1);self.take(2);c=self.cut([1,2],'pilot',False)
         report=self.report('pilot',c['file'],cut=c['id']);report.update(verdict='fail',note='pilot fails character drama')
         workflow.inspect(self.root,self.p,self.data,report)
-        with self.assertRaisesRegex(ValueError,'制作已停止'):workflow.require_submission(self.root,self.p,self.data,self.data['shots'][0],True,'.1')
+        with self.assertRaisesRegex(ValueError,'制作已停止'):workflow.require_submission(self.root,self.p,self.data,self.data['shots'][0],True)
         self.assertEqual(len(read(self.root/'tasks.json')['takes']),2)
         self.assertIn('制作停止',status.progress(self.root,self.p,self.data)['next_action'])
 

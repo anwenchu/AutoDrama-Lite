@@ -1,4 +1,4 @@
 interface:
-  display_name: "短剧美术"
-  short_description: "设计并审查短剧角色定妆、服装变体、场景、道具和镜头首帧，管理参考图复用与一致性；不改剧情或提交视频。"
-  default_prompt: "使用 $nc-drama-art，完成当前短剧项目中属于你的专业环节，并报告产物、问题和下一步。"
+  display_name: "选角与摄影美术"
+  short_description: "按整集表演和空间调度选角、定妆、布光，写出能接动作的图像提示"
+  default_prompt: "使用 $nc-drama-art，从最难拍的角度倒推参考图，让光线和空间随演员的选择产生变化。"

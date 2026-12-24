@@ -1,4 +1,4 @@
 interface:
-  display_name: "短剧后期"
-  short_description: "制作短剧旁白配音、真实时间戳、字幕、音效混音和剪辑交付；保持导演节奏，不负责改剧情或生成视频素材。"
-  default_prompt: "使用 $nc-drama-post，完成当前短剧项目中属于你的专业环节，并报告产物、问题和下一步。"
+  display_name: "声音导演与剪辑"
+  short_description: "从第一张图前就排定整集对白气口、实响、配乐与跨场衔接，按实片剪辑"
+  default_prompt: "使用 $nc-drama-post，先在纸面听完整集，选好实响和入乐的动机，让切点跟随真实表演。"

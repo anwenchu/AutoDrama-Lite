@@ -6,7 +6,7 @@ decision, never a consequence of these fields being present.
 import re
 
 from rehearsal import _spoken_parts
-from timing import retained_window, validate_schedule
+from timing import retained_window, shot_frames, validate_schedule
 
 
 ROLES = ('hook', 'turn', 'payoff')
@@ -71,6 +71,7 @@ def validate_story(story, beat_ids):
         if index < previous:
             raise ValueError('story.arc 须按剧本呈现开头、转折、回报，允许同拍')
         previous = index
+    _callback_specs(story, beats)
 
 
 def screen_issues(shot, body):
@@ -189,3 +190,153 @@ def validate_arc(project, story, shots, *, board=None, complete=False):
         if any(s['id'] == sid for s in shots):
             result.append(found)
     return result
+
+
+def _callback_specs(story, beats):
+    """A motif is optional. A declared pair must describe two distinct beats."""
+    rows = story.get('callbacks', [])
+    if not isinstance(rows, list):
+        raise ValueError('story.callbacks 须为数组，没有跨场呼应可省略')
+    order = {b: i for i, b in enumerate(beats)}
+    seen = set()
+    for i, row in enumerate(rows):
+        label = f'story.callbacks[{i}]'
+        if not isinstance(row, dict) or not all(_phrase(row.get(k)) for k in
+                ('setup', 'payoff', 'setup_cue', 'payoff_cue', 'change')):
+            raise ValueError(f'{label} 请标明 setup、payoff、setup_cue、payoff_cue 和第二次的变化 change')
+        a, b = row['setup'], row['payoff']
+        if a not in order or b not in order or order[a] >= order[b]:
+            raise ValueError(f'{label} 铺垫与回收须按当前剧本顺序引用不同节拍')
+        key = a, b, row['setup_cue'].strip(), row['payoff_cue'].strip()
+        if key in seen:
+            raise ValueError(f'{label} 重复登记同一组呼应')
+        seen.add(key)
+
+
+def validate_callbacks(project, story, shots, *, board=None, complete=False):
+    """Bind only covered beats. Times are relative to each planned edit, not observations."""
+    if not story.get('callbacks'):
+        return []
+    related = _related(shots, board)
+    local = {s['id'] for s in shots}
+    counts = {s['id']: s.get('beat_part', {}).get('count', 1) for s in board or []}
+    groups = {}
+    for i, shot in enumerate(related):
+        for beat in shot.get('beat_refs', []):
+            groups.setdefault(beat, []).append((i, shot))
+
+    def locate(beat, phrase):
+        parts = groups.get(beat, [])
+        if not complete and (not parts or any(
+                s.get('beat_part', {}).get('count', counts.get(s['id'], 1)) > len(parts)
+                for _, s in parts)):
+            return None
+        matches = []
+        for i, shot in parts:
+            start, stop = retained_window(project, shot)
+            for track, text, at, until in _events(project, shot, phrase):
+                if phrase not in text:
+                    continue
+                if at is not None and not (0 <= at < stop-start and
+                        (until is None or at < until <= stop-start+1e-7)):
+                    continue
+                matches.append((i, dict(beat=beat, shot=shot['id'], track=track,
+                                        cue=phrase, at=at, until=until)))
+        if len(matches) != 1:
+            reason = '未在剪入的排演中找到' if not matches else '对应多处，请用更明确的连续短语定位'
+            raise ValueError(f'跨场呼应 {beat}「{phrase}」{reason}')
+        return matches[0]
+
+    result = []
+    for index, row in enumerate(story['callbacks']):
+        pair = {role: locate(row[role], row[role+'_cue'].strip()) for role in ('setup', 'payoff')}
+        if pair['setup'] and pair['payoff']:
+            (a, first), (b, second) = pair['setup'], pair['payoff']
+            if a > b or (a == b and (first['at'] is None or second['at'] is None
+                                    or first['at'] >= second['at'])):
+                raise ValueError(f'跨场呼应 {row["setup"]} → {row["payoff"]} 须在剪后有可区分的先后顺序')
+        entry = {role: v[1] if v and v[1]['shot'] in local else None for role, v in pair.items()}
+        result.append(dict(index=index, change=row['change'], **entry))
+    return result
+
+
+def coverage(project, shots):
+    """Project this scope's paper direction, without inferring execution or adding checks."""
+    def fields(item, keys):
+        return {key: item.get(key) for key in keys} if isinstance(item, dict) else {}
+
+    rows, cursor = [], 0
+    fps = project.get('fps')
+    for shot in shots:
+        row = dict(shot=shot['id'], basis='paper_plan', camera=shot.get('camera'), visual=shot.get('visual'))
+        # A segment audit starts at frame zero of the requested scope. Never
+        # infer full-film time or recover a missing duration from another shot.
+        try:
+            frames = shot_frames(shot, fps)
+        except (ValueError, KeyError, TypeError, OverflowError):
+            frames, cursor = None, None
+        row['scope_frames'] = None
+        if cursor is not None:
+            row['scope_frames'] = dict(fps=fps, start=cursor, end_exclusive=cursor+frames)
+            cursor += frames
+        row.update(fields(shot.get('cinema'), ('scene', 'focus', 'staging', 'dramatic_change',
+                                               'camera_motivation', 'cut_motivation', 'reaction_time')))
+        actors = shot.get('performance')
+        row['performance'] = [fields(actor, ('character', 'trigger', 'behavior', 'emotion_from', 'emotion_to'))
+                              for actor in actors if isinstance(actor, dict)] if isinstance(actors, list) else []
+        row['sound'] = fields(shot.get('sound'), ('ambience', 'foreground', 'music', 'silence', 'bridge'))
+        rows.append(row)
+    return rows
+
+
+def exchanges(project, shots, *, prompts=None, coverage_rows=None):
+    """Compare words, visible listeners and timing. No claim of actual performance."""
+    rows = []
+    if coverage_rows is None:
+        coverage_rows = coverage(project, shots)
+    for shot, view in zip(shots, coverage_rows):
+        if not shot.get('dialogue'):
+            continue
+        start, end = retained_window(project, shot)
+        native = project.get('audio_mode', 'native') == 'native'
+        shift = start if native else 0
+        frames = view['scope_frames']
+        origin = frames['start'] / frames['fps'] if frames else None
+        body = (prompts or {}).get(shot['id'])
+        directions = _spoken_parts(body, shot['dialogue'])[0] if body and native else None
+        cues = shot.get('execution', {}).get('cues', [])
+        people = {a['character']: _phrase(a.get('behavior')) for a in shot.get('performance', [])}
+        for n, line in enumerate(shot['dialogue'], 1):
+            a, b = line['at'] - shift, line['until'] - shift
+            # A character may have been busy before the line. Only locate a
+            # uniquely staged gesture, without declaring it caused by speech.
+            target = line.get('addressee')
+            behavior = people.get(target) if isinstance(target, str) and target != line.get('speaker') else None
+            matches = [c for c in cues if behavior and behavior in c['cue']]
+            gesture = None
+            if len(matches) == 1:
+                cue = matches[0]
+                lo, hi = round(cue['at']-start, 6), round(cue['until']-start, 6)
+                phase = 'before' if hi <= round(a, 6) else 'after' if lo >= round(b, 6) else 'overlap'
+                gesture = dict(cue=cue['cue'], at=lo, until=hi, phase=phase)
+            # Only a literal clue, never a semantic verdict. The internal contract
+            # and the spoken line itself do not count as performance directions.
+            notes = _phrase(line.get('delivery_notes'))
+            match = notes in directions if directions is not None and notes else None
+            scope_at = round(origin+a, 6) if origin is not None else None
+            scope_until = round(origin+b, 6) if origin is not None else None
+            if rows and scope_at is not None and rows[-1]['scope_until'] is not None:
+                rows[-1]['gap_to_next'] = round(scope_at - rows[-1]['scope_until'], 6)
+            rows.append(dict(shot=shot['id'], line=n, at=round(a, 6), until=round(b, 6),
+                             scope_at=scope_at, scope_until=scope_until, gap_to_next=None,
+                             delivery_literal_in_prompt=match,
+                             speaker=line.get('speaker'), addressee=target, addressee_action=gesture,
+                             delivery=line.get('delivery', 'on_screen'), text=line.get('text'),
+                             intent=line.get('intent'), delivery_notes=line.get('delivery_notes'),
+                             focus=shot.get('cinema', {}).get('focus'),
+                             others={k: v for k, v in people.items() if k != line.get('speaker')},
+                             reaction=line.get('listener_reaction'),
+                             overlapping_actions=[c['cue'] for c in cues
+                                                  if c['at']-start < b and c['until']-start > a],
+                             to_cut=round(end-start-b, 6)))
+    return rows
